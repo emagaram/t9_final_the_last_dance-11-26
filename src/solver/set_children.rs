@@ -19,7 +19,7 @@ use crate::nodes::predecessor::{get_full_path_from_predecessor, get_predecessor_
 use crate::nodes::reader::{new_process_tasks, TasksData};
 use crate::nodes::standard_node::StandardNode;
 use crate::nodes::writer::{Task, WriterWorker};
-use crate::scorecast::{ais_bigrams::AISBigrams, scorecast::Scorecast};
+use crate::scorecast::ais_bigrams::AISBigrams;
 use crate::state::State;
 
 use crate::settings::{PRINT_NODE_EVERY, PRINT_TASK_EVERY, READ_BATCH_SIZE};
@@ -103,7 +103,6 @@ pub fn set_children(
         let tasks_received_counter = AtomicUsize::new(0);
         let mut writer = WriterWorker::new(full_layout.clone());
 
-        let scorecast = &state.scorecast;
         let ais_bigrams = &state.ais_bigrams;
         let nodes_seen_layer_counter = &state.nodes_seen_layer_counter;
         let total_seen_layer_counter = &state.total_nodes_seen_counter;
@@ -193,7 +192,6 @@ pub fn set_children(
                             &mut new_node_chunk,
                             &predecessors_map,
                             hm_static_tree,
-                            scorecast,
                             ais_bigrams,
                             threshold,
                             should_log_node,
@@ -254,7 +252,6 @@ fn evaluate_node(
     new_node_chunk: &mut Vec<StandardNode>,
     predecessors_map: &HashMap<PartitionId, PathScores>,
     hm_static_tree: &HashMap<Set32, StaticTrie32>,
-    scorecast: &Scorecast,
     ais_bigrams: &AISBigrams,
     threshold: f32,
     should_log: bool,
@@ -287,8 +284,6 @@ fn evaluate_node(
     }
     node.score = score;
     node.path_scores = path_scores;
-    // Do this at the end now
-    // scorecast.update_current_base_scores(node.path.key_set, score);
     new_node_chunk.push(node);
     for counter in counters {
         counter.fetch_add(1, Ordering::Relaxed);

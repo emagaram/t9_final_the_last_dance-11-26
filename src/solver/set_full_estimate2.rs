@@ -116,7 +116,7 @@ pub fn set_full_estimate2(
 
 // cargo test --profile dev-opt --lib set_full_estimate2
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::BTreeMap,
         path::{Path, PathBuf},
@@ -198,7 +198,7 @@ mod tests {
     }
 
     /// Every partition of every combo set over `letters` for `layouts`, with a score derived from its ID
-    fn write_layer(directory: &str, letters: &str, layouts: &[&[usize]]) {
+    pub(crate) fn write_layer(directory: &str, letters: &str, layouts: &[&[usize]]) {
         for &layout in layouts {
             let mut writer = WriterWorker::new(layout.to_vec());
             let num_letters = layout.iter().sum::<usize>() as u32;

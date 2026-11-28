@@ -15,6 +15,7 @@ use crate::{
     solver::{
         create_root::create_root, set_children::set_children, set_full_estimate::set_full_estimate,
         set_full_estimate2::set_full_estimate2,
+        set_scorecast_base_scores::set_scorecast_base_scores,
     },
     state::State,
     util::{get_num_calc_workers, get_num_read_workers},
@@ -97,13 +98,20 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
             total_nodes_seen = state.total_nodes_seen_counter.load(std::sync::atomic::Ordering::Relaxed),
             elapsed_set_children_time = ?state.total_elapsed_set_children, layer_completed = layer, "Layer completed"
         );
-        // Call update scorecast for all ais_bigram scorecasts using new data from layer
 
-        // Go back thru the layer we just generated and add call update scorecast values. The value entered for each subkeyboard
-        // is the score + the interaction score. eg ABC LM: S(ABC LM) + AIS (AIS LM)
-
-        // get_scorecast_base_scores(layer, threshold, scorecast);
-        update_scorecast(layer, threshold, &mut state.scorecast);
+        // The last layer has no keys left to place, so there is nothing to estimate (Scorecast::update asserts it)
+        if layer + 1 < target_num_keys {
+            // First, since the scorecast's base scores include each node's AIS
+            state.ais_bigrams.update_all(layer, threshold);
+            update_scorecast(
+                layer,
+                threshold,
+                &mut state.scorecast,
+                &state.ais_bigrams,
+                &state.next_layouts,
+                &state.directory,
+            );
+        }
         let full_estimate_start = Instant::now();
         if USE_FULL_ESTIMATE2 {
             let marks = set_full_estimate2(
@@ -150,7 +158,15 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
     );
 }
 
-fn update_scorecast(layer: usize, threshold: f32, scorecast: &mut Scorecast) {
+/// Loads the layer's saved scorecast, or records the layer's nodes in it and updates it
+fn update_scorecast(
+    layer: usize,
+    threshold: f32,
+    scorecast: &mut Scorecast,
+    ais_bigrams: &AISBigrams,
+    layouts: &[Vec<usize>],
+    directory: &str,
+) {
     let scorecast_path = format!("scorecasts/scorecast_{}.bin", layer);
     if std::path::Path::new(&scorecast_path).exists() {
         match Scorecast::read(&scorecast_path) {
@@ -164,6 +180,7 @@ fn update_scorecast(layer: usize, threshold: f32, scorecast: &mut Scorecast) {
         }
     } else {
         println!("No existing scorecast found, creating a new one");
+        set_scorecast_base_scores(scorecast, ais_bigrams, layouts, directory);
         scorecast.update(threshold);
         scorecast.save(&scorecast_path);
     }

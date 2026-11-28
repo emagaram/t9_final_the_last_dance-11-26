@@ -8,5 +8,6 @@ pub mod pipeline;
 pub mod set_children;
 pub mod set_full_estimate;
 pub mod set_full_estimate2;
+pub mod set_scorecast_base_scores;
 pub mod solver;
 pub mod util;

@@ -1,7 +1,7 @@
 use bincode::{Decode, Encode};
 
 use crate::{
-    general::set32::Set32,
+    general::{key_path::KeyPath, set32::Set32},
     globals::NUM_LETTERS,
     scorecast::scorecast::{Scorecast, ScorecastEncodeable},
     util::set32_to_string,
@@ -49,7 +49,8 @@ impl AISBigrams {
     /// `excluded` letters are ignored by every bigram's scorecast, but can still be in the bigram itself.
     pub fn new(target_num_keys: usize, excluded: Set32) -> Self {
         Self {
-            scorecasts: std::array::from_fn(|_| Scorecast::new(target_num_keys, excluded)),
+            // A bigram's scorecast only covers the keys other than the bigram, so it has one key fewer to place
+            scorecasts: std::array::from_fn(|_| Scorecast::new(target_num_keys - 1, excluded)),
         }
     }
 
@@ -79,11 +80,37 @@ impl AISBigrams {
         self.scorecasts[Self::bigram_index(bigram)]
             .update_current_base_scores(other_letters, score);
     }
+    /// Lower bound on the interaction of `bigram` with the keys still to be placed, given `other_letters` on the
+    /// other placed keys.
     pub fn get_bigram_score(&self, bigram: Set32, other_letters: Set32) -> Option<f32> {
         self.scorecasts[Self::bigram_index(bigram)]
             .get_score_target_num_keys(other_letters.union(bigram))
     }
-    pub fn update_all(&mut self, threshold: f32) {
+
+    /// AIS of `path`: the sum of `get_bigram_score` over every bigram within each key, e.g. ABC DE -> AB, AC, BC,
+    /// DE. A bigram with no bound adds 0.
+    pub fn get_path_score(&self, path: &KeyPath) -> f32 {
+        path.keys
+            .iter()
+            .flat_map(|key| key.subsets_of_size(2))
+            .filter_map(|bigram| self.get_bigram_score(bigram, path.key_set.difference(bigram)))
+            .sum()
+    }
+
+    /// Sets the bound `get_bigram_score` returns for `bigram` when `remaining` letters are left to place
+    #[cfg(test)]
+    pub(crate) fn insert_bigram_estimate(&mut self, bigram: Set32, remaining: Set32, score: f32) {
+        self.scorecasts[Self::bigram_index(bigram)]
+            .partial_estimates_target_num_keys
+            .insert(remaining, score);
+    }
+
+    /// Call at the end of every layer. A layer n node records its n other keys, so layer 0 (a lone bigram)
+    /// records nothing and is skipped. Table i then holds covers by i+1 other keys, the way `Scorecast` counts them.
+    pub fn update_all(&mut self, layer: usize, threshold: f32) {
+        if layer == 0 {
+            return;
+        }
         for (idx, scorecast) in self.scorecasts.iter_mut().enumerate() {
             println!(
                 "Updating scorecast for {}",
@@ -101,9 +128,22 @@ impl AISBigrams {
 mod tests {
     use super::*;
     use crate::{
-        create_set32_str, scorecast::scorecast::ScorecastEncodeable,
-        settings::AIS_BIGRAM_EXCLUDED_CHARS, util::ALPHABET_SET32,
+        create_set32_str, create_set32s_vec,
+        evaluation::{
+            evaluate::config_to_opt_letter_map_fast,
+            final_evaluate::{
+                final_evaluate::{all_paths_minus_one, final_evaluate_bigrams},
+                path_scores::PathScores,
+                scores_hm_tree::{gen_hm_dyn_tree_new, gen_hm_static_tree32},
+                scores_hm_tree_node::StaticTrie32,
+            },
+        },
+        general::partition_id::PartitionId,
+        scorecast::scorecast::ScorecastEncodeable,
+        settings::AIS_BIGRAM_EXCLUDED_CHARS,
+        util::{compare_letters, ALPHABET_SET32},
     };
+    use gxhash::HashMap as GxHashMap;
     use std::collections::HashMap;
 
     fn excluded() -> Set32 {
@@ -172,7 +212,8 @@ mod tests {
             decoded.scorecasts[idx].partial_estimates_target_num_keys,
             bigrams.scorecasts[idx].partial_estimates_target_num_keys
         );
-        assert!(decoded.scorecasts.iter().all(|s| s.target_num_keys == 10));
+        // One key fewer than the layout: the bigram itself
+        assert!(decoded.scorecasts.iter().all(|s| s.target_num_keys == 9));
         assert!(decoded
             .scorecasts
             .iter()
@@ -211,6 +252,125 @@ mod tests {
         assert_eq!(
             bigrams.get_bigram_score(bigram, create_set32_str!("ts")),
             Some(4.0)
+        );
+    }
+
+    #[test]
+    fn get_path_score_sums_every_bigram_in_every_key() {
+        let mut bigrams = AISBigrams::new(10, Set32::EMPTY);
+        let path = KeyPath::from_set_path(create_set32s_vec!("abc,de"));
+        // Each bigram's bound is looked up under the letters the path doesn't use
+        let complement = ALPHABET_SET32.difference(path.key_set);
+        for (bigram, score) in [
+            ("ab", 1.0),
+            ("ac", 2.0),
+            ("bc", 4.0),
+            ("de", 8.0),
+            ("ad", 99.0),
+        ] {
+            bigrams.insert_bigram_estimate(create_set32_str!(bigram), complement, score);
+        }
+        // "ad" spans two keys, so it isn't counted
+        assert_eq!(bigrams.get_path_score(&path), 15.0);
+
+        // Only "bc" has a bound for this complement, so the other bigrams add 0
+        let path = KeyPath::from_set_path(create_set32s_vec!("abc,fg"));
+        let complement = ALPHABET_SET32.difference(path.key_set);
+        bigrams.insert_bigram_estimate(create_set32_str!("bc"), complement, 0.5);
+        assert_eq!(bigrams.get_path_score(&path), 0.5);
+    }
+
+    fn canonical(mut path: Vec<Set32>) -> Vec<Set32> {
+        path.sort_by(|a, b| compare_letters(*b, *a));
+        path
+    }
+
+    /// `final_evaluate_bigrams` on `path`, after scoring every minus-one sub-path into `preds`.
+    fn dp_path_scores(
+        path: &[Set32],
+        preds: &mut GxHashMap<PartitionId, PathScores>,
+        tree: &GxHashMap<Set32, StaticTrie32>,
+    ) -> PathScores {
+        let id = PartitionId::from_keys(path);
+        if let Some(scores) = preds.get(&id) {
+            return scores.clone();
+        }
+        for sub_path in all_paths_minus_one(path) {
+            dp_path_scores(&canonical(sub_path), preds, tree);
+        }
+        let key_set = path.iter().fold(Set32::EMPTY, |acc, key| acc.union(*key));
+        let letter_map = config_to_opt_letter_map_fast(path.iter());
+        let scores = final_evaluate_bigrams(path, key_set, &letter_map, preds, tree, false)
+            .expect("every sub-path was scored first");
+        preds.insert(id, scores.clone());
+        scores
+    }
+
+    /// The interaction `evaluate_node` records for `bigram` in `keys`
+    fn interaction(
+        keys: Vec<Set32>,
+        bigram: Set32,
+        preds: &mut GxHashMap<PartitionId, PathScores>,
+        tree: &GxHashMap<Set32, StaticTrie32>,
+    ) -> f32 {
+        let scores = dp_path_scores(&canonical(keys), preds, tree);
+        let total = scores
+            .bigram_totals()
+            .find(|(b, _)| *b == bigram)
+            .unwrap()
+            .1;
+        total
+    }
+
+    // Runs one real partial-estimate round, which allocates a few GB (see SCORECAST_THREAD_NUMS)
+    // RUSTFLAGS="-Awarnings" cargo test --release --lib bigram_bound_matches_best_completion -- --nocapture
+    #[test]
+    fn bigram_bound_matches_best_completion() {
+        // Each pair of c-f on one key, next to an ab key, adds 1
+        let cdef = create_set32_str!("cdef");
+        let mut conditionals: GxHashMap<Set32, Vec<(PartitionId, f64)>> = GxHashMap::default();
+        for pair in cdef.subsets_of_size(2) {
+            let ab = create_set32_str!("ab");
+            conditionals
+                .entry(ab.union(pair))
+                .or_default()
+                .push((PartitionId::from_keys(&[ab, pair]), 1.0));
+        }
+        let tree = gen_hm_static_tree32(gen_hm_dyn_tree_new(conditionals));
+        let mut preds = GxHashMap::default();
+
+        // Only c-f count, which keeps the DP small
+        let ab = create_set32_str!("ab");
+        let threshold = 100.0;
+        let mut bigrams = AISBigrams::new(4, ALPHABET_SET32.difference(cdef));
+
+        // Layer 0: a lone [ab] has no other keys
+        bigrams.update_all(0, threshold);
+        // Layer 1: every [ab, k]
+        for size in 2..=cdef.count_ones() {
+            for k in cdef.subsets_of_size(size) {
+                let score = interaction(vec![ab, k], ab, &mut preds, &tree);
+                bigrams.update_bigram_base_scores(ab, k, score);
+            }
+        }
+        // update_all(1, ..) for ab alone, the other 350 bigrams would each run the DP for nothing
+        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold);
+
+        // [ab, gh] leaves 2 of the 4 keys for cdef. A 3+1 split puts the last letter on its own key.
+        let best = ["cd,ef", "ce,df", "cf,de", "cde", "cdf", "cef", "def"]
+            .into_iter()
+            .map(|keys| {
+                let mut keys = create_set32s_vec!(keys);
+                keys.push(ab);
+                interaction(keys, ab, &mut preds, &tree)
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert_eq!(best, 2.0);
+
+        // Pieces add up exactly here, so the bound is tight. A single cdef key (6) or 3 keys (1) would be wrong.
+        assert_eq!(
+            bigrams.get_bigram_score(ab, create_set32_str!("gh")),
+            Some(best)
         );
     }
 }

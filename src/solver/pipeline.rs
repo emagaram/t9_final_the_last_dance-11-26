@@ -67,6 +67,26 @@ pub fn run_pipeline<T: Send, R: Send, W: Send>(
     calc: impl Fn(R, &Sender<W>) + Sync,
     write: impl FnMut(W) + Send,
 ) -> PipelineStats {
+    let (write_sender, write_receiver) = bounded(WRITE_BUFFER_SIZE);
+
+    thread::scope(|s| {
+        let writer = s.spawn(move || receive_all(write_receiver, write));
+        // The closure owns the only sender, and is dropped once every calc worker is done, which ends the writer
+        let calc_queue = run_read_calc(tasks, read, move |result| calc(result, &write_sender));
+        PipelineStats {
+            calc_queue,
+            write_queue: writer.join().expect("Writer panicked"),
+        }
+    })
+}
+
+/// `run_pipeline` without the writer, for calc workers that only update shared state. Returns once everything is
+/// calculated. Panics if any of the workers did.
+pub fn run_read_calc<T: Send, R: Send>(
+    tasks: impl Iterator<Item = T>,
+    read: impl Fn(T) -> R + Sync,
+    calc: impl Fn(R) + Sync,
+) -> QueueStats {
     let cpu_count = num_cpus::get();
     let num_read_workers = get_num_read_workers(cpu_count, READ_CALC_RATIO);
     let num_calc_workers = get_num_calc_workers(cpu_count, READ_CALC_RATIO);
@@ -75,7 +95,6 @@ pub fn run_pipeline<T: Send, R: Send, W: Send>(
     // to wake up for every task.
     let (read_sender, read_receiver) = unbounded();
     let (calc_sender, calc_receiver) = bounded(num_read_workers);
-    let (write_sender, write_receiver) = bounded(WRITE_BUFFER_SIZE);
 
     thread::scope(|s| {
         let (read, calc) = (&read, &calc);
@@ -94,14 +113,10 @@ pub fn run_pipeline<T: Send, R: Send, W: Send>(
         let mut calc_workers = Vec::new();
         for _ in 0..num_calc_workers {
             let calc_receiver = calc_receiver.clone();
-            let write_sender = write_sender.clone();
-            calc_workers.push(
-                s.spawn(move || receive_all(calc_receiver, |result| calc(result, &write_sender))),
-            );
+            calc_workers.push(s.spawn(move || receive_all(calc_receiver, calc)));
         }
-        let writer = s.spawn(move || receive_all(write_receiver, write));
         // The workers have their own clones
-        drop((read_receiver, calc_sender, calc_receiver, write_sender));
+        drop((read_receiver, calc_sender, calc_receiver));
 
         for task in tasks {
             // Only fails if every read worker panicked
@@ -111,14 +126,11 @@ pub fn run_pipeline<T: Send, R: Send, W: Send>(
         }
         drop(read_sender);
 
-        PipelineStats {
-            calc_queue: calc_workers
-                .into_iter()
-                .map(|worker| worker.join().expect("Calc worker panicked"))
-                .reduce(QueueStats::merge)
-                .unwrap(),
-            write_queue: writer.join().expect("Writer panicked"),
-        }
+        calc_workers
+            .into_iter()
+            .map(|worker| worker.join().expect("Calc worker panicked"))
+            .reduce(QueueStats::merge)
+            .unwrap()
     })
 }
 
@@ -149,6 +161,23 @@ mod tests {
         );
         assert_eq!(stats.calc_queue.received, NUM_TASKS as usize);
         assert_eq!(stats.write_queue.received, NUM_TASKS as usize);
+    }
+
+    #[test]
+    fn every_task_is_calculated_once() {
+        let calculated = std::sync::Mutex::new(Vec::new());
+        let stats = run_read_calc(
+            0..NUM_TASKS,
+            |task| task * 2,
+            |result| calculated.lock().unwrap().push(result + 1),
+        );
+        let mut calculated = calculated.into_inner().unwrap();
+        calculated.sort();
+        assert_eq!(
+            calculated,
+            (0..NUM_TASKS).map(|i| i * 2 + 1).collect::<Vec<_>>()
+        );
+        assert_eq!(stats.received, NUM_TASKS as usize);
     }
 
     #[test]
