@@ -9,6 +9,7 @@ pub mod scratch;
 pub mod settings;
 pub mod solver;
 pub mod state;
+pub mod testing;
 pub mod tracing;
 pub mod types;
 

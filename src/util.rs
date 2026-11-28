@@ -23,7 +23,7 @@ macro_rules! create_btreeset {
 #[macro_export]
 macro_rules! create_word {
     ($word:expr_2021) => {{
-        use crate::globals::CHAR_TO_INDEX;
+        use $crate::globals::CHAR_TO_INDEX;
         let mut result: Vec<u8> = Vec::new();
         for ch in $word.chars() {
             result.push(*CHAR_TO_INDEX.get(&ch).unwrap_or(&0));
@@ -35,7 +35,7 @@ macro_rules! create_word {
 #[macro_export]
 macro_rules! create_set32 {
     ($($ch:expr_2021),*) => {{
-            use crate::globals::CHAR_TO_INDEX;
+            use $crate::globals::CHAR_TO_INDEX;
             let mut res = Set32::EMPTY;
             for ch in [$($ch),*] {
                 res = res.add(CHAR_TO_INDEX[&ch] as u32);
@@ -47,8 +47,8 @@ macro_rules! create_set32 {
 #[macro_export]
 macro_rules! create_set32_str {
     ($chars:expr_2021) => {{
-        use crate::general::set32::Set32;
-        use crate::globals::CHAR_TO_INDEX;
+        use $crate::general::set32::Set32;
+        use $crate::globals::CHAR_TO_INDEX;
         let mut res = Set32::EMPTY;
         for ch in $chars.chars() {
             res = res.add(CHAR_TO_INDEX[&ch] as u32);
@@ -59,8 +59,8 @@ macro_rules! create_set32_str {
 #[macro_export]
 macro_rules! create_set32s_vec {
     ($chars:expr_2021) => {{
-        use crate::general::set32::Set32;
-        use crate::globals::CHAR_TO_INDEX;
+        use $crate::general::set32::Set32;
+        use $crate::globals::CHAR_TO_INDEX;
         let sets = $chars
             .split(',')
             .map(|ch| {

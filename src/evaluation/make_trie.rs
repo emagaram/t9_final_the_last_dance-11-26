@@ -26,13 +26,17 @@ pub fn trie_path_for_dict(dict: &str) -> String {
 /// to `trie_path_for_dict(dict)` in the cwd, where the solver's `HM_TRIE` expects it.
 /// Run with `cargo run --release --bin make_trie -- DICT.json`
 pub fn make_trie(dict: &str) -> HashMap<Set32, StaticTrie32> {
+    make_trie_at(dict, &trie_path_for_dict(dict))
+}
+
+/// Same as `make_trie`, saved to `out_path`
+pub fn make_trie_at(dict: &str, out_path: &str) -> HashMap<Set32, StaticTrie32> {
     let hm_vec = gen_hm_vec_new(dict);
     let hm_dyn_tree = gen_hm_dyn_tree_new(hm_vec);
     let hm_static_tree = gen_hm_static_tree32(hm_dyn_tree);
 
-    let out_path = trie_path_for_dict(dict);
     println!("Saving trie to {}", out_path);
-    save_stream32(&hm_static_tree, &out_path);
+    save_stream32(&hm_static_tree, out_path);
     println!("Trie saved");
     hm_static_tree
 }

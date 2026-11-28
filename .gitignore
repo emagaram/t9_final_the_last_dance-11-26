@@ -17,6 +17,8 @@ scorecasts/
 *.log
 *log.txt
 test_data/
+# Generated test data; each env's env.toml and dict.json are committed
+test_envs/*/data/
 hm_trie32_20000.bin
 
 # Rust

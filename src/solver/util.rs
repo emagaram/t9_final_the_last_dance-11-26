@@ -116,6 +116,14 @@ pub fn get_max_key_length(layout: &[usize], target_num_keys: usize, num_letters:
     min(highest_possible, layout[layout.len() - 1])
 }
 
+/// Whether `layout` has exactly `target_num_keys` keys once its unused letters are single-letter keys. These are the
+/// solutions. `get_max_key_length` never leaves fewer keys than that, so they have no children and can be in any
+/// layer, not just the last.
+pub fn is_complete_layout(layout: &[usize], target_num_keys: usize, num_letters: usize) -> bool {
+    let num_letters_used: usize = layout.iter().sum();
+    layout.len() + (num_letters - num_letters_used) == target_num_keys
+}
+
 // Layout 3 3 3, GHU TZ' WXY -> ABC GHU WXY
 //               least 433: VWXY GHU TZ'
 // But if we have GHU JKL XYZ -> ABC GHU TZ'
@@ -242,6 +250,25 @@ mod tests {
         // 7 6, 10, 27   (27 - 13) = 13 letters, 8 keys left. 13 - 7*1 = 6
         let max_length = super::get_max_key_length(&vec![7, 7], target_num_keys, num_letters);
         assert_eq!(max_length, 6); // Example expected value
+    }
+
+    #[test]
+    fn test_is_complete_layout() {
+        let target_num_keys = 10;
+        let num_letters = 27;
+        // 10 keys on all 27 letters
+        assert!(super::is_complete_layout(&vec![3, 3, 3, 3, 3, 3, 3, 2, 2, 2], target_num_keys, num_letters));
+        // 9 keys on 26 letters, and the last letter is the 10th key
+        assert!(super::is_complete_layout(&vec![3, 3, 3, 3, 3, 3, 3, 3, 2], target_num_keys, num_letters));
+        // 1 key and 9 single letters
+        assert!(super::is_complete_layout(&vec![18], target_num_keys, num_letters));
+        // 10 keys on 26 letters leave an 11th
+        assert!(!super::is_complete_layout(&vec![3, 3, 3, 3, 3, 3, 2, 2, 2, 2], target_num_keys, num_letters));
+        assert!(!super::is_complete_layout(&vec![3, 3, 3], target_num_keys, num_letters));
+        // Complete layouts get no children
+        for layout in [vec![3, 3, 3, 3, 3, 3, 3, 3, 2], vec![18]] {
+            assert_eq!(super::get_max_key_length(&layout, target_num_keys, num_letters), 1);
+        }
     }
 
     #[test]

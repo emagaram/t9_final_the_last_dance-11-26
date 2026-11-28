@@ -63,11 +63,14 @@ smallvec = "1.16.6"
 sysinfo = "0.40.4"
 tempfile = "3.27.0"
 thread_local = "1.1.10"
+toml = "0.8"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tracing-tree = "0.4.1"
 
 
-# [features]
+[features]
+# 6-letter alphabet for the hand-checkable solver tests. Only use it with `--test env_tiny`; the unit tests assume 27 letters
+tiny = []
 # io-uring = ["dep:io-uring"]

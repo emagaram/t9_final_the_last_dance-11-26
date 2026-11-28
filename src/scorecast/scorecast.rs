@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::{rename, File};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
-use tracing::{span, Level};
+use tracing::{span, warn, Level};
 
 use crate::general::set32::Set32;
 use crate::globals::NUM_LETTERS;
@@ -49,6 +49,29 @@ impl ScorecastEncodeable {
     }
 }
 
+/// Bytes of one dense per-letter-set table, which every scorecast thread allocates
+const TABLE_BYTES: u64 = (std::mem::size_of::<f32>() as u64) << NUM_LETTERS;
+
+/// `SCORECAST_THREAD_NUMS` for the layer, capped to what fits in available memory: each thread holds one table,
+/// and the previous step's result takes one more. The result is the same for any count.
+fn scorecast_thread_count(layer: usize) -> usize {
+    let wanted = SCORECAST_THREAD_NUMS[layer.min(SCORECAST_THREAD_NUMS.len() - 1)];
+    let Ok(mut system) = sysinfo::System::new() else {
+        return wanted;
+    };
+    system.refresh_memory();
+    let fit = (system.available_memory().saturating_sub(TABLE_BYTES) / TABLE_BYTES) as usize;
+    if fit < wanted {
+        warn!(
+            wanted,
+            fit,
+            available_memory = system.available_memory(),
+            "Fewer scorecast threads to fit in memory"
+        );
+    }
+    wanted.min(fit).max(1)
+}
+
 #[derive(Debug, Clone)]
 pub struct Scorecast {
     /// Given a Set32 with num of current keys equal to last completed layers, returns the smallest score for that Set32 assuming target_num_keys as the final number of keys.
@@ -78,18 +101,17 @@ impl Scorecast {
     }
 
     pub fn save(&self, path: &str) {
+        let path = Path::new(path);
+        // Before the temp file, which goes in the same directory
+        std::fs::create_dir_all(path.parent().unwrap())
+            .expect("Unable to create scorecasts directory");
         let file = tempfile::Builder::new()
-            .tempfile_in(Path::new(path).parent().unwrap())
+            .tempfile_in(path.parent().unwrap())
             .expect("Unable to create temp file");
         let mut writer = BufWriter::new(&file);
         let data = ScorecastEncodeable::from_scorecast(self);
         bincode::encode_into_std_write(data, &mut writer, config::standard()).unwrap();
         file.as_file().sync_all().expect("Unable to sync temp file");
-        let path = Path::new(path);
-        if !path.is_dir() {
-            std::fs::create_dir_all(path.parent().unwrap())
-                .expect("Unable to create scorecasts directory");
-        }
         rename(file.path(), path).expect("Unable to rename temp file to scorecast file");
     }
 
@@ -127,7 +149,9 @@ impl Scorecast {
         res
     }
 
-    pub fn update(&mut self, threshold: f32) {
+    /// `parallel` runs the estimate DFS on its own thread pool. Pass false when the caller already runs
+    /// scorecasts in parallel (`AISBigrams`): a pool per update only adds 512 MB tables to allocate and merge.
+    pub fn update(&mut self, threshold: f32, parallel: bool) {
         let span_set_children = span!(Level::DEBUG, "Updating scorecast");
         let _enter_children = span_set_children.enter();
         self.update_pathkey_scores_by_layer();
@@ -135,6 +159,7 @@ impl Scorecast {
         self.partial_estimates_target_num_keys = self.generate_partial_estimates(
             threshold,
             self.target_num_keys - self.pathkey_scores_by_layer.len(),
+            parallel,
         );
     }
 
@@ -162,12 +187,14 @@ impl Scorecast {
         &mut self,
         threshold: f32,
         target_num_keys: usize,
+        parallel: bool,
     ) -> HashMap<Set32, f32> {
         Self::build_hm_par_from_base_scores(
             &self.pathkey_scores_by_layer,
             target_num_keys,
             threshold,
             self.letters(),
+            parallel,
         )
     }
     // Take previous base_scores and union them with single letters such that the number of keys they represent equals the base score we are trying to add.
@@ -209,6 +236,7 @@ impl Scorecast {
         target_layer_count: usize,
         threshold: f32,
         letters: Set32,
+        parallel: bool,
     ) -> HashMap<Set32, f32> {
         fn dfs(
             node_solution: Set32,
@@ -266,6 +294,29 @@ impl Scorecast {
                 );
             }
         }
+        /// Runs `dfs` from each of `starters` into one fresh table
+        fn search(
+            starters: impl Iterator<Item = Set32>,
+            nodes_solution: &[f32],
+            layer_to_compare: &[(Set32, f32)],
+            max_depth: usize,
+            threshold: f32,
+        ) -> Vec<f32> {
+            let mut result = vec![f32::NAN; 1 << NUM_LETTERS];
+            let mut visited_vecs = vec![Vec::new(); max_depth];
+            visited_vecs[0] = layer_to_compare.to_vec();
+            for starter in starters {
+                dfs(
+                    starter,
+                    nodes_solution,
+                    0,
+                    &mut visited_vecs,
+                    &mut result,
+                    threshold,
+                );
+            }
+            result
+        }
         let span_build_scorecast_par = span!(Level::DEBUG, "Updating pathkey scores by layer");
         let _enter_children = span_build_scorecast_par.enter();
         let mut result = vec![f32::NAN; 1 << NUM_LETTERS];
@@ -303,52 +354,31 @@ impl Scorecast {
                 total_layers_added += layers_to_subtract;
                 continue;
             }
-            let curr_solution = result.clone();
-
             // Sets with excluded letters are never recorded, so starting from them finds nothing
-            let starters: Vec<Set32> = letters
-                .subsets_of_size(total_layers_added as u32)
-                .collect();
+            let starters = letters.subsets_of_size(total_layers_added as u32);
 
-            let thread_nums = SCORECAST_THREAD_NUMS;
-            let thread_count =
-                thread_nums[pathkey_scores_by_layer.len().min(thread_nums.len() - 1)];
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(thread_count)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                // Parallel processing of starters
-                let next = starters
-                    .par_iter()
-                    .fold(
-                        || {
-                            // Initialize both thread-local structures once per thread
-                            let thread_result = vec![f32::NAN; 1 << NUM_LETTERS];
-                            let mut thread_visited_vecs = vec![Vec::new(); max_depth];
-                            // Initial copy of visited data
-                            thread_visited_vecs[0] = layer_to_compare.clone();
-                            (thread_result, thread_visited_vecs)
-                        },
-                        |(mut thread_result, mut thread_visited_vecs), starter| {
-                            // Just reset visited data for each new starter
-
-                            dfs(
-                                *starter,
-                                &curr_solution,
-                                0,
-                                &mut thread_visited_vecs,
-                                &mut thread_result,
+            result = if parallel {
+                let starters: Vec<Set32> = starters.collect();
+                let thread_count = scorecast_thread_count(pathkey_scores_by_layer.len());
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(thread_count)
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    // One table per thread, each searching every thread_count-th starter. A rayon fold would
+                    // make a table per split instead, hundreds per step.
+                    (0..thread_count)
+                        .into_par_iter()
+                        .map(|chunk| {
+                            search(
+                                starters.iter().copied().skip(chunk).step_by(thread_count),
+                                &result,
+                                layer_to_compare,
+                                max_depth,
                                 threshold,
-                            );
-
-                            (thread_result, thread_visited_vecs)
-                        },
-                    )
-                    .map(|(thread_result, _)| thread_result)
-                    .reduce(
-                        || vec![f32::NAN; 1 << NUM_LETTERS], // Identity for reduction
-                        |mut acc, thread_result| {
+                            )
+                        })
+                        .reduce_with(|mut acc, thread_result| {
                             // Merge results by taking minimum values (excluding NaN)
                             for (acc_val, thread_val) in acc.iter_mut().zip(thread_result.iter()) {
                                 if !thread_val.is_nan() {
@@ -358,10 +388,12 @@ impl Scorecast {
                                 }
                             }
                             acc
-                        },
-                    );
-                result = next;
-            });
+                        })
+                        .unwrap()
+                })
+            } else {
+                search(starters, &result, layer_to_compare, max_depth, threshold)
+            };
             layers_remaining -= layers_to_subtract;
             total_layers_added += layers_to_subtract;
         }

@@ -4,16 +4,13 @@ use std::{
 };
 
 use crate::{
-    create_set32_str,
     evaluation::final_evaluate::scores_hm_tree::read_stream32,
     general::set32::Set32,
     scorecast::{ais_bigrams::AISBigrams, scorecast::Scorecast},
-    settings::{
-        AIS_BIGRAM_EXCLUDED_CHARS, FULL_ESTIMATE_CACHE_BYTES, HM_TRIE, ITERATION_ID,
-        READ_CALC_RATIO, USE_FULL_ESTIMATE2,
-    },
+    settings::READ_CALC_RATIO,
     solver::{
-        create_root::create_root, set_children::set_children, set_full_estimate::set_full_estimate,
+        best_solution::save_best_solution, config::SolverConfig, create_root::create_root,
+        set_children::set_children, set_full_estimate::set_full_estimate,
         set_full_estimate2::set_full_estimate2,
         set_scorecast_base_scores::set_scorecast_base_scores,
     },
@@ -21,17 +18,22 @@ use crate::{
     util::{get_num_calc_workers, get_num_read_workers},
 };
 use gxhash::{HashSet, HashSetExt};
-use tracing::{error, info, span, Level};
+use tracing::{info, span, Level};
 
-pub fn solver(threshold: f32, target_num_keys: usize) {
+pub fn solver(config: &SolverConfig) {
+    let threshold = config.threshold;
+    let target_num_keys = config.target_num_keys;
+    let directory = config.directory.as_str();
     let mut state: State;
 
-    if let Some(progress_inner) = State::load(ITERATION_ID) {
+    if let Some(progress_inner) = State::load(directory) {
         info!("Loaded progress from file");
         state = progress_inner;
+        // The saved directory is where the state was first written, not where a copied state now lives
+        state.directory = directory.to_string();
     } else {
         info!("No progress file found, starting fresh.");
-        create_root(ITERATION_ID);
+        create_root(directory);
         state = State {
             layouts_to_eval: vec![vec![]],
             next_layouts: Vec::new(),
@@ -42,23 +44,19 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
             total_nodes_seen_counter: AtomicUsize::new(0),
             total_elapsed_set_children: Duration::ZERO,
             scorecast: Scorecast::new(target_num_keys, Set32::EMPTY),
-            ais_bigrams: AISBigrams::new(
-                target_num_keys,
-                create_set32_str!(AIS_BIGRAM_EXCLUDED_CHARS),
-            ),
+            ais_bigrams: AISBigrams::new(target_num_keys, config.bigram_excluded),
             seen: HashSet::new(),
-            directory: ITERATION_ID.to_string(),
+            directory: directory.to_string(),
         };
     }
 
     // Create the static tree for the hm trie before starting the solver
-    let hm_static_tree = match read_stream32(HM_TRIE) {
-        Ok(tree) => tree,
-        Err(e) => {
-            error!(?e, "Failed to read hm_static_tree from file");
-            return;
-        }
-    };
+    let hm_static_tree = read_stream32(&config.trie_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read hm_static_tree from {}: {e}",
+            config.trie_path
+        )
+    });
 
     let cpu_count = num_cpus::get();
     let num_read_workers = get_num_read_workers(cpu_count, READ_CALC_RATIO);
@@ -68,7 +66,8 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
         "Starting solver with threshold: {}, target_num_keys: {}, num_read_workers: {}, num_calc_workers: {}",
         threshold, target_num_keys, num_read_workers, num_calc_workers
     );
-    while state.layer < target_num_keys {
+    assert!(config.num_layers <= target_num_keys);
+    while state.layer < config.num_layers {
         let layer = state.layer;
         let span_evaluate_layer = span!(Level::INFO, "evaluate_layer", 
             layer = layer,
@@ -85,7 +84,7 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
                 &layout_config,
                 target_num_keys,
                 &hm_static_tree,
-                ITERATION_ID,
+                directory,
                 threshold,
                 &mut state,
             );
@@ -110,16 +109,17 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
                 &state.ais_bigrams,
                 &state.next_layouts,
                 &state.directory,
+                &config.scorecast_dir,
             );
         }
         let full_estimate_start = Instant::now();
-        if USE_FULL_ESTIMATE2 {
+        if config.use_full_estimate2 {
             let marks = set_full_estimate2(
                 &state.scorecast,
                 &state.next_layouts,
                 &state.directory,
                 threshold,
-                FULL_ESTIMATE_CACHE_BYTES,
+                config.full_estimate_cache_bytes,
             );
             info!(layer, ?marks, "Pending marks for layer");
         } else {
@@ -132,7 +132,7 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
         }
         info!(
             layer,
-            use_full_estimate2 = USE_FULL_ESTIMATE2,
+            use_full_estimate2 = config.use_full_estimate2,
             elapsed = ?full_estimate_start.elapsed(),
             "Full estimate done"
         );
@@ -147,6 +147,13 @@ pub fn solver(threshold: f32, target_num_keys: usize) {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         state.save();
     }
+    // `seen` has every layout on disk, and complete ones are in every layer, not just the last
+    save_best_solution(
+        directory,
+        &state.seen,
+        target_num_keys,
+        state.layer >= target_num_keys,
+    );
     info!(
         total_nodes_created = state
             .total_nodes_created_counter
@@ -166,8 +173,9 @@ fn update_scorecast(
     ais_bigrams: &AISBigrams,
     layouts: &[Vec<usize>],
     directory: &str,
+    scorecast_dir: &str,
 ) {
-    let scorecast_path = format!("scorecasts/scorecast_{}.bin", layer);
+    let scorecast_path = format!("{}/scorecast_{}.bin", scorecast_dir, layer);
     if std::path::Path::new(&scorecast_path).exists() {
         match Scorecast::read(&scorecast_path) {
             Ok(loaded_scorecast) => {
@@ -181,7 +189,7 @@ fn update_scorecast(
     } else {
         println!("No existing scorecast found, creating a new one");
         set_scorecast_base_scores(scorecast, ais_bigrams, layouts, directory);
-        scorecast.update(threshold);
+        scorecast.update(threshold, true);
         scorecast.save(&scorecast_path);
     }
 }

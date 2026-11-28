@@ -1,4 +1,5 @@
 use bincode::{Decode, Encode};
+use rayon::prelude::*;
 
 use crate::{
     general::{key_path::KeyPath, set32::Set32},
@@ -111,13 +112,17 @@ impl AISBigrams {
         if layer == 0 {
             return;
         }
-        for (idx, scorecast) in self.scorecasts.iter_mut().enumerate() {
-            println!(
-                "Updating scorecast for {}",
-                set32_to_string(Self::bigram_from_index(idx))
-            );
-            scorecast.update(threshold);
-        }
+        self.scorecasts
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(idx, scorecast)| {
+                println!(
+                    "Updating scorecast for {}",
+                    set32_to_string(Self::bigram_from_index(idx))
+                );
+                // Already one scorecast per thread, so each runs single-threaded
+                scorecast.update(threshold, false);
+            });
     }
 }
 
@@ -322,7 +327,7 @@ mod tests {
         total
     }
 
-    // Runs one real partial-estimate round, which allocates a few GB (see SCORECAST_THREAD_NUMS)
+    // Runs one real partial-estimate round, which allocates about 1 GB (two dense tables)
     // RUSTFLAGS="-Awarnings" cargo test --release --lib bigram_bound_matches_best_completion -- --nocapture
     #[test]
     fn bigram_bound_matches_best_completion() {
@@ -354,7 +359,7 @@ mod tests {
             }
         }
         // update_all(1, ..) for ab alone, the other 350 bigrams would each run the DP for nothing
-        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold);
+        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold, false);
 
         // [ab, gh] leaves 2 of the 4 keys for cdef. A 3+1 split puts the last letter on its own key.
         let best = ["cd,ef", "ce,df", "cf,de", "cde", "cdf", "cef", "def"]
