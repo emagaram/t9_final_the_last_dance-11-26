@@ -10,6 +10,7 @@ use crate::{
     general::set32::Set32,
 };
 use gxhash::HashMap;
+use tracing::info;
 
 /// Derives the trie output path from the dictionary path, matching the
 /// existing naming convention: `word_freq_20000.json` -> `hm_trie32_20000.bin`.
@@ -35,9 +36,9 @@ pub fn make_trie_at(dict: &str, out_path: &str) -> HashMap<Set32, StaticTrie32> 
     let hm_dyn_tree = gen_hm_dyn_tree_new(hm_vec);
     let hm_static_tree = gen_hm_static_tree32(hm_dyn_tree);
 
-    println!("Saving trie to {}", out_path);
+    info!(path = out_path, "Saving trie");
     save_stream32(&hm_static_tree, out_path);
-    println!("Trie saved");
+    info!(path = out_path, "Trie saved");
     hm_static_tree
 }
 

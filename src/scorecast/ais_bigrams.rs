@@ -1,5 +1,8 @@
+use std::time::Instant;
+
 use bincode::{Decode, Encode};
 use rayon::prelude::*;
+use tracing::{debug, info};
 
 use crate::{
     general::{key_path::KeyPath, set32::Set32},
@@ -112,17 +115,19 @@ impl AISBigrams {
         if layer == 0 {
             return;
         }
+        let start = Instant::now();
         self.scorecasts
             .par_iter_mut()
             .enumerate()
             .for_each(|(idx, scorecast)| {
-                println!(
-                    "Updating scorecast for {}",
-                    set32_to_string(Self::bigram_from_index(idx))
+                debug!(
+                    bigram = set32_to_string(Self::bigram_from_index(idx)),
+                    "Updating bigram scorecast"
                 );
                 // Already one scorecast per thread, so each runs single-threaded
                 scorecast.update(threshold, false);
             });
+        info!(layer = layer, elapsed = ?start.elapsed(), "Updated AIS bigram scorecasts");
     }
 }
 

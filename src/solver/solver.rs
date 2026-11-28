@@ -187,7 +187,7 @@ fn update_scorecast(
             }
         }
     } else {
-        println!("No existing scorecast found, creating a new one");
+        info!(layer = layer, "No existing scorecast found, creating a new one");
         set_scorecast_base_scores(scorecast, ais_bigrams, layouts, directory);
         scorecast.update(threshold, true);
         scorecast.save(&scorecast_path);

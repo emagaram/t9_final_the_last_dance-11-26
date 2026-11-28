@@ -141,9 +141,9 @@ fn get_bigrams(ordered_path: &[Set32]) -> Vec<Set32> {
     {
         for i in 1..ordered_path.len() {
             if compare_letters(ordered_path[i], ordered_path[i - 1]).is_ge() {
-                println!(
-                    "Out of order path passed into first bigram: {}",
-                    crate::util::set32s_to_string(ordered_path)
+                tracing::error!(
+                    path = crate::util::set32s_to_string(ordered_path),
+                    "Out of order path passed into first bigram"
                 );
             }
         }

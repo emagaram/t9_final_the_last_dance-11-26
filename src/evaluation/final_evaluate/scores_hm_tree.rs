@@ -20,6 +20,7 @@ use dashmap::{DashMap, Entry};
 use gxhash::{HashMap, HashMapExt};
 use itertools::Itertools;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use tracing::{error, info};
 
 fn filter_sort_letter_seq(groups: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     groups
@@ -136,7 +137,7 @@ fn process_length_group_new(
 ) {
     let n = words.len();
     let num_pairs = n * n.saturating_sub(1) / 2;
-    println!("Len {} processing pairs in parallel: {}", len, num_pairs);
+    info!(len = len, num_pairs = num_pairs, "Processing word pairs in parallel");
 
     (0..num_pairs).into_par_iter().for_each(|k| {
         let (i, j) = triangular_pair(k, n);
@@ -203,19 +204,19 @@ pub fn gen_hm_vec_new(dict: &str) -> HashMap<Set32, Vec<(PartitionId, f64)>> {
 
         // Update and print progress
         let completed_count = completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        println!(
-            "HmVec progress: {}/{} length groups completed ({:.1}%)",
-            completed_count,
-            total_groups,
+        info!(
+            completed = completed_count,
+            total = total_groups,
+            "HmVec progress: {:.1}% of length groups",
             (completed_count as f32 / total_groups as f32) * 100.0
         );
     });
-    println!("Converting DashMap to HashMap");
+    info!("Converting DashMap to HashMap");
     let result = result
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
-    println!("Conversion complete\n");
+    info!("Conversion complete");
     result
 }
 
@@ -237,25 +238,25 @@ pub fn gen_hm_dyn_tree_new(
     hm_pairs: HashMap<Set32, Vec<(PartitionId, f64)>>, // comes from gen_hm_vec_u128
 ) -> HashMap<Set32, DynNode> {
     let result: DashMap<Set32, DynNode> = DashMap::with_capacity(hm_pairs.len());
-    println!("Building dynamic trie from pairs");
+    info!("Building dynamic trie from pairs");
     hm_pairs.into_par_iter().for_each(|(key, pairs)| {
         result.insert(key, build_dyn_trie_u128(pairs));
     });
-    println!("Dynamic trie construction complete.\nConverting to HashMap");
+    info!("Dynamic trie construction complete, converting to HashMap");
     let result = result.into_iter().collect();
-    println!("Conversion complete\n");
+    info!("Conversion complete");
     result
 }
 
 pub fn gen_hm_static_tree64(hm_dyn_tree: HashMap<Set32, DynNode>) -> HashMap<Set32, StaticTrie64> {
     let result: DashMap<Set32, StaticTrie64> = DashMap::new();
-    println!("Building static trie from dynamic trie");
+    info!("Building static trie from dynamic trie");
     hm_dyn_tree.into_par_iter().for_each(|(key, root)| {
         result.insert(key, build_static_trie(root));
     });
-    println!("Static trie construction complete.\nConverting to HashMap");
+    info!("Static trie construction complete, converting to HashMap");
     let result = result.into_iter().collect();
-    println!("Conversion complete\n");
+    info!("Conversion complete");
     result
 }
 
@@ -316,8 +317,8 @@ pub fn save_stream32(hm_static_tree: &HashMap<Set32, StaticTrie32>, path: &str) 
             bincode::encode_into_std_write(hm_static_tree, &mut writer, config::standard())
                 .unwrap();
         }
-        Err(_) => {
-            eprintln!("Failed to create hm_tree file");
+        Err(e) => {
+            error!(path = path, error = %e, "Failed to create hm_tree file");
         }
     }
 }

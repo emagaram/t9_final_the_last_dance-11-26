@@ -1,4 +1,5 @@
 use std::{cmp::Ordering, fs::File};
+use tracing::error;
 
 use crate::{
     general::set32::Set32,
@@ -260,7 +261,7 @@ where
 pub fn get_set_file_deep(path: &str, options: &std::fs::OpenOptions) -> Result<File, ()> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         if std::fs::create_dir_all(parent).is_err() {
-            eprintln!("Failed to create directory: {}", parent.display());
+            error!(directory = %parent.display(), "Failed to create directory");
             return Err(());
         }
     }
