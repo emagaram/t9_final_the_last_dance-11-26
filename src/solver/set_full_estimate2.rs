@@ -117,6 +117,11 @@ pub fn set_full_estimate2(
 // cargo test --profile dev-opt --lib set_full_estimate2
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+    };
+
     use gxhash::{HashMap, HashMapExt};
 
     use super::*;
@@ -129,13 +134,21 @@ mod tests {
         },
         settings::NUM_KEYS,
         solver::{pending_marks::child_marks, set_full_estimate::set_full_estimate},
-        util::compare_letters,
+        util::{compare_letters, ALPHABET_SET32},
     };
 
     const LETTERS: &str = "abcdefg";
     // [3,2] has two parent layouts, [2,2] one, and the first two none
     const LAYOUTS: [&[usize]; 4] = [&[4, 2], &[3, 3], &[3, 2], &[2, 2]];
-    const THRESHOLD: f32 = 0.3;
+    // Every 3-key layout of 9 letters: [3,3,2] and [3,2,2] have two parent layouts each
+    const LAYOUTS_9: [&[usize]; 6] = [
+        &[4, 3, 2],
+        &[3, 3, 3],
+        &[4, 2, 2],
+        &[3, 3, 2],
+        &[3, 2, 2],
+        &[2, 2, 2],
+    ];
 
     #[test]
     fn child_marks_shrink_keys_with_three_or_more_letters() {
@@ -184,12 +197,12 @@ mod tests {
         (id.0 % 1000) as f32 / 1000.0
     }
 
-    /// Every partition of every combo set over LETTERS for LAYOUTS, with a score derived from its ID
-    fn write_layer(directory: &str) {
-        for layout in LAYOUTS {
+    /// Every partition of every combo set over `letters` for `layouts`, with a score derived from its ID
+    fn write_layer(directory: &str, letters: &str, layouts: &[&[usize]]) {
+        for &layout in layouts {
             let mut writer = WriterWorker::new(layout.to_vec());
             let num_letters = layout.iter().sum::<usize>() as u32;
-            for combo_set in create_set32_str!(LETTERS).subsets_of_size(num_letters) {
+            for combo_set in create_set32_str!(letters).subsets_of_size(num_letters) {
                 let nodes: Vec<StandardNode> = partitions(combo_set, layout)
                     .into_iter()
                     .map(|mut keys| {
@@ -210,8 +223,8 @@ mod tests {
     }
 
     /// (is_valid_set, is_valid) of every node
-    fn read_flags(directory: &str) -> HashMap<PartitionId, (bool, bool)> {
-        let chunks = LayerChunks::load(directory, LAYOUTS.iter().map(|l| l.to_vec()).collect());
+    fn read_flags(directory: &str, layouts: &[&[usize]]) -> HashMap<PartitionId, (bool, bool)> {
+        let chunks = LayerChunks::load(directory, layouts.iter().map(|l| l.to_vec()).collect());
         let mut flags = HashMap::new();
         for layout in 0..chunks.layouts.len() {
             let file = chunks.open(layout);
@@ -224,32 +237,268 @@ mod tests {
         flags
     }
 
-    #[test]
-    fn same_flags_as_set_full_estimate() {
-        let scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
-        let layouts: Vec<Vec<usize>> = LAYOUTS.iter().map(|l| l.to_vec()).collect();
-        let dir = tempfile::tempdir().unwrap();
-        let directory = dir.path().to_str().unwrap();
-        write_layer(directory);
-        set_full_estimate(&scorecast, &layouts, directory, THRESHOLD);
-        let expected = read_flags(directory);
+    /// Every node's score, sorted
+    fn sorted_scores(directory: &str, layouts: &[&[usize]]) -> Vec<f32> {
+        let chunks = LayerChunks::load(directory, layouts.iter().map(|l| l.to_vec()).collect());
+        let mut scores: Vec<f32> = (0..chunks.layouts.len())
+            .flat_map(|layout| {
+                let file = chunks.open(layout);
+                chunks.metadata[layout]
+                    .items
+                    .keys()
+                    .flat_map(|&combo_set| chunks.read(&file, layout, combo_set))
+                    .map(|node| node.score)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        scores.sort_by(f32::total_cmp);
+        scores
+    }
 
-        assert!(expected.values().all(|&(is_valid_set, _)| is_valid_set));
-        // Some nodes are only valid because of a parent, and some aren't valid at all
-        assert!(expected
+    /// A threshold that only the lowest-scoring `pass` share of `scores` is under, so the tests work whatever
+    /// scale `score` uses
+    fn threshold_for(scores: &[f32], pass: f64) -> f32 {
+        scores
+            .get((scores.len() as f64 * pass) as usize)
+            .copied()
+            .unwrap_or(f32::INFINITY)
+    }
+
+    /// A scorecast with estimates (0 to `unit`) for two thirds of the layer's combo sets, so the scorecast term
+    /// isn't always 0
+    fn filled_scorecast(directory: &str, layouts: &[&[usize]], unit: f32) -> Scorecast {
+        let mut scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
+        let chunks = LayerChunks::load(directory, layouts.iter().map(|l| l.to_vec()).collect());
+        for &combo_set in chunks.metadata.iter().flat_map(|m| m.items.keys()) {
+            if combo_set.0 % 3 != 0 {
+                // Keyed by the letters not in the combo set, as get_score_target_num_keys looks them up
+                scorecast.partial_estimates_target_num_keys.insert(
+                    ALPHABET_SET32.difference(combo_set),
+                    unit * (combo_set.0 % 5) as f32 / 4.0,
+                );
+            }
+        }
+        scorecast
+    }
+
+    /// Every file under `dir`, by path relative to it
+    fn read_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(current) = dirs.pop() {
+            for entry in std::fs::read_dir(current).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    files.insert(path.strip_prefix(dir).unwrap().to_path_buf(), bytes);
+                }
+            }
+        }
+        files
+    }
+
+    /// Panics unless `dir` holds exactly the files in `expected`, byte for byte
+    fn assert_same_files(expected: &BTreeMap<PathBuf, Vec<u8>>, dir: &Path, context: &str) {
+        let actual = read_tree(dir);
+        assert_eq!(
+            expected.keys().collect::<Vec<_>>(),
+            actual.keys().collect::<Vec<_>>(),
+            "{context}: different files"
+        );
+        let different: Vec<&PathBuf> = expected
             .iter()
-            .any(|(&id, &(_, is_valid))| is_valid && score(id) >= THRESHOLD));
-        assert!(expected.values().any(|&(_, is_valid)| !is_valid));
+            .filter(|(path, bytes)| actual[*path] != **bytes)
+            .map(|(path, _)| path)
+            .collect();
+        assert!(different.is_empty(), "{context}: {different:?} differ");
+    }
 
-        // usize::MAX never flushes, 64 B flushes on almost every task
-        for cap in [usize::MAX, 64] {
-            let dir = tempfile::tempdir().unwrap();
-            let directory = dir.path().to_str().unwrap();
-            write_layer(directory);
-            let stats = set_full_estimate2(&scorecast, &layouts, directory, THRESHOLD, cap);
-            assert_eq!(read_flags(directory), expected, "cap {cap}");
-            assert_eq!(stats.freezes > 0, cap == 64, "cap {cap}: {stats:?}");
-            assert_eq!(stats.pending_bytes, 0);
+    /// Every node file and metadata file must come out byte for byte the same as from set_full_estimate, for every
+    /// threshold, scorecast and cap
+    #[test]
+    fn byte_identical_to_set_full_estimate() {
+        let mut capped_freezes = 0;
+        for (letters, layout_list) in [(LETTERS, &LAYOUTS[..]), ("abcdefghi", &LAYOUTS_9[..])] {
+            let layouts: Vec<Vec<usize>> = layout_list.iter().map(|l| l.to_vec()).collect();
+            let template = tempfile::tempdir().unwrap();
+            let template_dir = template.path().to_str().unwrap();
+            write_layer(template_dir, letters, layout_list);
+            let scores = sorted_scores(template_dir, layout_list);
+            let median = threshold_for(&scores, 0.5);
+            let scorecasts = [
+                Scorecast::new(NUM_KEYS, Set32::EMPTY),
+                filled_scorecast(template_dir, layout_list, median),
+            ];
+
+            for pass in [0.0, 0.1, 0.3, 0.7, 1.0] {
+                let threshold = threshold_for(&scores, pass);
+                for (s, scorecast) in scorecasts.iter().enumerate() {
+                    let original = tempfile::tempdir().unwrap();
+                    let original_dir = original.path().to_str().unwrap();
+                    copy_dir(template.path(), original.path());
+                    set_full_estimate(scorecast, &layouts, original_dir, threshold);
+                    let expected = read_tree(original.path());
+
+                    if pass == 0.3 && s == 0 {
+                        // The data must exercise the marks: some nodes are only valid because of a parent,
+                        // and some aren't valid at all
+                        let flags = read_flags(original_dir, layout_list);
+                        assert!(flags.values().all(|&(is_valid_set, _)| is_valid_set));
+                        assert!(flags
+                            .iter()
+                            .any(|(&id, &(_, is_valid))| is_valid && score(id) >= threshold));
+                        assert!(flags.values().any(|&(_, is_valid)| !is_valid));
+                    }
+
+                    // usize::MAX never flushes, 64 B flushes on almost every task, 4 KB now and then
+                    for cap in [usize::MAX, 64, 4096] {
+                        let context = format!("{letters}, pass {pass}, scorecast {s}, cap {cap}");
+                        let dir = tempfile::tempdir().unwrap();
+                        copy_dir(template.path(), dir.path());
+                        let directory = dir.path().to_str().unwrap();
+                        let stats =
+                            set_full_estimate2(scorecast, &layouts, directory, threshold, cap);
+                        assert_same_files(&expected, dir.path(), &context);
+                        assert_eq!(stats.pending_bytes, 0, "{context}");
+                        if cap == usize::MAX {
+                            assert_eq!(stats.freezes, 0, "{context}");
+                        } else {
+                            capped_freezes += stats.freezes;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(capped_freezes > 0, "No capped run flushed");
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    /// Times the original, set_full_estimate2, and set_full_estimate2 with a cap of a tenth of its peak, alternating
+    /// so neither gets a warmer machine. The lowest-scoring `pass` share of nodes passes on score alone. Every run
+    /// starts from a fresh copy of the same layer and must leave the same bytes on disk as the original's first run.
+    fn compare_speed(letters: &str, layout_list: &[&[usize]], runs: usize, pass: f64) {
+        let scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
+        let layouts: Vec<Vec<usize>> = layout_list.iter().map(|l| l.to_vec()).collect();
+        let template = tempfile::tempdir().unwrap();
+        let template_dir = template.path().to_str().unwrap();
+        write_layer(template_dir, letters, layout_list);
+        let scores = sorted_scores(template_dir, layout_list);
+        let threshold = threshold_for(&scores, pass);
+        let passing = scores.partition_point(|&score| score < threshold);
+        let chunks = LayerChunks::load(template_dir, layouts.clone());
+        let num_chunks: usize = chunks.metadata.iter().map(|m| m.items.len()).sum();
+        let num_bytes: usize = chunks
+            .metadata
+            .iter()
+            .flat_map(|m| m.items.values())
+            .map(|item| item.len_bytes)
+            .sum();
+
+        let mut expected = None;
+        let mut valid = 0;
+        let mut peak = 0;
+        let mut capped_stats = None;
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        for run in 0..runs {
+            for (version, version_times) in times.iter_mut().enumerate() {
+                let dir = tempfile::tempdir().unwrap();
+                copy_dir(template.path(), dir.path());
+                let directory = dir.path().to_str().unwrap();
+                let start = Instant::now();
+                match version {
+                    0 => set_full_estimate(&scorecast, &layouts, directory, threshold),
+                    1 => {
+                        let stats = set_full_estimate2(
+                            &scorecast,
+                            &layouts,
+                            directory,
+                            threshold,
+                            usize::MAX,
+                        );
+                        peak = stats.peak_bytes;
+                    }
+                    _ => {
+                        let cap = peak / 10;
+                        let stats =
+                            set_full_estimate2(&scorecast, &layouts, directory, threshold, cap);
+                        capped_stats = Some(stats);
+                    }
+                }
+                version_times.push(start.elapsed());
+                if let Some(expected) = &expected {
+                    let context = format!("run {run}, version {version}");
+                    assert_same_files(expected, dir.path(), &context);
+                } else {
+                    let flags = read_flags(directory, layout_list);
+                    valid = flags.values().filter(|&&(_, is_valid)| is_valid).count();
+                    expected = Some(read_tree(dir.path()));
+                }
+            }
+        }
+
+        println!(
+            "{} letters, {} layouts: {} nodes in {} chunks, {:.1} MB. {} pass on score alone, {} valid in the end",
+            letters.len(),
+            layout_list.len(),
+            scores.len(),
+            num_chunks,
+            num_bytes as f64 / 1e6,
+            passing,
+            valid,
+        );
+        let names = [
+            "set_full_estimate".to_string(),
+            "set_full_estimate2".to_string(),
+            format!("set_full_estimate2, cap {:.2} MB", peak as f64 / 10.0 / 1e6),
+        ];
+        for (name, version_times) in names.iter().zip(times.iter_mut()) {
+            version_times.sort();
+            println!(
+                "  {name:34} min {:>9.2?}  median {:>9.2?}",
+                version_times[0],
+                version_times[version_times.len() / 2]
+            );
+        }
+        println!(
+            "  peak pending marks {:.2} MB; capped run: {:?}\n",
+            peak as f64 / 1e6,
+            capped_stats.unwrap()
+        );
+    }
+
+    // cargo test --release --lib speed_vs_set_full_estimate -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn speed_vs_set_full_estimate() {
+        // Every 3-key layout of up to 10 letters
+        let layouts: [&[usize]; 8] = [
+            &[4, 4, 2],
+            &[4, 3, 3],
+            &[3, 3, 3],
+            &[4, 3, 2],
+            &[3, 3, 2],
+            &[4, 2, 2],
+            &[3, 2, 2],
+            &[2, 2, 2],
+        ];
+        // 30%: most valid nodes depend on a parent's mark. 100%: every node is valid on its own.
+        for pass in [0.3, 1.0] {
+            compare_speed(LETTERS, &LAYOUTS, 10, pass);
+            compare_speed("abcdefghijkl", &layouts, 3, pass);
         }
     }
 }
