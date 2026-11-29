@@ -109,9 +109,9 @@ cargo test --release --test env_fixtures -- --ignored                # on EC2; f
       - If the layout produced no nodes, `break`; larger `key_len` would need those nodes as predecessors.
    7. Push the layout to `next_layouts` and `seen`, then call `state.save()`. This per-layout save is what makes runs resumable.
 3. **`update_scorecast`** (skipped on the last layer, which has no keys left to estimate): load `{config.scorecast_dir}/scorecast_{layer}.bin` if it exists. Otherwise run `Scorecast::update(threshold)` and save the result.
-4. **`set_full_estimate`** (`solver/set_full_estimate.rs`) goes over `next_layouts` in descending letter-sum order, so parents come first. It rewrites every node **in place** with `is_valid_set = true`. A node gets `is_valid` if either:
+4. **`set_full_estimate`** (`solver/set_full_estimate.rs`, skipped on the last layer, whose nodes have no children) goes over `next_layouts` in descending letter-sum order, so parents come first. It rewrites every node **in place** with `is_valid_set = true`. A node gets `is_valid` if either:
    - some valid same-layer parent (the same path with one more letter on some key) exists, or
-   - `score + scorecast.get_score_target_num_keys(key_set) < threshold`.
+   - `score + ais_bigrams.get_path_score(path) + scorecast.get_score_target_num_keys(key_set) < threshold`. The AIS term covers collisions between the node's own bigrams and the keys still to place; neither the node's score nor the scorecast's pieces count those. It logs the average of 100 × AIS / (that sum) over the nodes it checks.
    - With `USE_FULL_ESTIMATE2`, `solver/set_full_estimate2.rs` computes the same flags in reverse: each valid node marks its same-layer children (one letter fewer). Marks wait in memory (`solver/pending_marks.rs`) until the child chunk is evaluated. If the marks that can be flushed exceed `FULL_ESTIMATE_CACHE_BYTES`, the workers freeze and those marks are written to disk.
 5. Set `layouts_to_eval = next_layouts`, increment `layer`, and `state.save()`. Repeat while `layer < config.num_layers` (`target_num_keys` in production). A later call with a higher `num_layers` resumes from `progress.bin`.
 6. **`save_best_solution`** (`solver/best_solution.rs`) runs after the loop, on every call. It writes the lowest-scoring complete layout to `{directory}/best.json`.

@@ -84,6 +84,7 @@ fn check_full_estimates(name: &str) {
     let layouts = layer_layouts(&fixture.dir, layer);
     let scorecast = Scorecast::read(fixture.scorecast_path(layer).to_str().unwrap())
         .expect("Failed to read scorecast");
+    let ais_bigrams = fixture.ais_bigrams(layer);
     let copy = || {
         let dir = tempfile::tempdir().unwrap();
         copy_dir(&fixture.dir.join(&layer_dir), &dir.path().join(&layer_dir));
@@ -95,6 +96,7 @@ fn check_full_estimates(name: &str) {
     let original = copy();
     set_full_estimate(
         &scorecast,
+        &ais_bigrams,
         &layouts,
         original.path().to_str().unwrap(),
         env.threshold,
@@ -110,6 +112,7 @@ fn check_full_estimates(name: &str) {
         let dir = copy();
         let stats = set_full_estimate2(
             &scorecast,
+            &ais_bigrams,
             &layouts,
             dir.path().to_str().unwrap(),
             env.threshold,

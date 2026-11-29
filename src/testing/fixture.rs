@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use crate::{
-    evaluation::make_trie::make_trie_at, globals::TINY_ALPHABET, settings::USE_FULL_ESTIMATE2,
-    solver::solver::solver, testing::envs::TestEnv,
+    evaluation::make_trie::make_trie_at, globals::TINY_ALPHABET,
+    scorecast::ais_bigrams::AISBigrams, settings::USE_FULL_ESTIMATE2, solver::solver::solver,
+    state::StateSerialized, testing::envs::TestEnv,
 };
 
 /// Written last, so test data without it is unfinished
@@ -166,6 +167,18 @@ impl Fixture {
     /// The scorecast that set the `is_valid` flags of layer `layer` (1-based)
     pub fn scorecast_path(&self, layer: usize) -> PathBuf {
         self.dir.join(format!("scorecasts/scorecast_{}.bin", layer - 1))
+    }
+
+    /// The AIS bounds that set the `is_valid` flags of layer `layer` (1-based), from the state saved after it
+    pub fn ais_bigrams(&self, layer: usize) -> AISBigrams {
+        let file = fs::File::open(progress_snapshot(&self.dir, layer))
+            .expect("Failed to open progress snapshot");
+        let state: StateSerialized = bincode::decode_from_std_read(
+            &mut std::io::BufReader::new(file),
+            bincode::config::standard(),
+        )
+        .expect("Failed to decode progress snapshot");
+        state.ais_bigrams
     }
 
     /// Reruns layer `layer` (1-based: the one that writes `L{layer}`) with the current code, starting from the

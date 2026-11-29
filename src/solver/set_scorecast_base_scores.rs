@@ -1,6 +1,9 @@
 use std::{
     fs::File,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::Instant,
 };
 
@@ -15,8 +18,10 @@ use crate::{
 
 /// Records every node of `layouts` in `scorecast` as its score plus its AIS, under its letters, e.g. ABC LM as
 /// Score(ABC LM) + AIS(ABC LM). Call after `AISBigrams::update_all` for the layer, so the AIS bounds are for the
-/// keys still to be placed.
+/// keys still to be placed. After layer 0, also logs the average share of AIS in what was recorded,
+/// 100 * AIS / (AIS + score) per node.
 pub fn set_scorecast_base_scores(
+    layer: usize,
     scorecast: &Scorecast,
     ais_bigrams: &AISBigrams,
     layouts: &[Vec<usize>],
@@ -25,6 +30,7 @@ pub fn set_scorecast_base_scores(
     let span_base_scores = span!(
         Level::INFO,
         "set_scorecast_base_scores",
+        layer = layer,
         layouts = ?layouts
     );
     let _enter_base_scores = span_base_scores.enter();
@@ -44,6 +50,9 @@ pub fn set_scorecast_base_scores(
             .map(move |batch| (layout, batch))
     });
     let nodes_seen = AtomicUsize::new(0);
+    // Sum of 100 * AIS / (AIS + score) and how many nodes it covers. Layer 0 has no AIS bounds yet
+    // (`AISBigrams::update_all` skips it), so it is only tracked after.
+    let ais_share = Mutex::new((0.0f64, 0usize));
 
     let stats = run_read_calc(
         tasks,
@@ -54,12 +63,25 @@ pub fn set_scorecast_base_scores(
                 .collect::<Vec<_>>()
         },
         |batch| {
+            // Added to `ais_share` once per batch, to keep the lock out of the node loop
+            let (mut share_sum, mut share_count) = (0.0, 0);
             for nodes in batch {
                 for node in &nodes {
                     let ais = ais_bigrams.get_path_score(&node.path);
-                    scorecast.update_current_base_scores(node.path.key_set, node.score + ais);
+                    let score_with_ais = node.score + ais;
+                    scorecast.update_current_base_scores(node.path.key_set, score_with_ais);
+                    // A node with no collisions and no AIS is 0 / 0, which says nothing about AIS
+                    if layer > 0 && score_with_ais > 0.0 {
+                        share_sum += 100.0 * ais as f64 / score_with_ais as f64;
+                        share_count += 1;
+                    }
                 }
                 nodes_seen.fetch_add(nodes.len(), Ordering::Relaxed);
+            }
+            if share_count > 0 {
+                let mut share = ais_share.lock().unwrap();
+                share.0 += share_sum;
+                share.1 += share_count;
             }
         },
     );
@@ -70,6 +92,15 @@ pub fn set_scorecast_base_scores(
         average_reader_channel_fullness = stats.avg_fullness(),
         "Finished set_scorecast_base_scores",
     );
+    if layer > 0 {
+        let (share_sum, share_count) = ais_share.into_inner().unwrap();
+        info!(
+            layer,
+            nodes_counted = share_count,
+            avg_ais_percent = share_sum / share_count as f64,
+            "Average AIS share of scorecast base scores, 100 * AIS / (AIS + score)",
+        );
+    }
 }
 
 // cargo test --profile dev-opt --lib set_scorecast_base_scores
@@ -117,7 +148,7 @@ mod tests {
         }
 
         let scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
-        set_scorecast_base_scores(&scorecast, &ais_bigrams, &layouts, directory);
+        set_scorecast_base_scores(1, &scorecast, &ais_bigrams, &layouts, directory);
 
         let mut expected = HashMap::new();
         let mut min_scores = HashMap::new();

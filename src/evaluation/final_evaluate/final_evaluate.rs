@@ -590,7 +590,10 @@ mod tests {
                 dp_buckets(&path, &mut old_predecessors_map, &hm_static_tree)
             );
         }
-        assert!(num_pairs > 0, "no bigram had a score, the comparison proves nothing");
+        assert!(
+            num_pairs > 0,
+            "no bigram had a score, the comparison proves nothing"
+        );
     }
 
     /// With only 2-letter keys every interaction belongs to some key, so the bigrams add up to

@@ -4,7 +4,7 @@ use std::{
     fs::File,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use std::{
 
 use bincode::config;
 use crossbeam_channel::bounded;
-use tracing::{span, Level};
+use tracing::{info, span, Level};
 
 use crate::{
     general::{partition_id::PartitionId, set32::Set32},
@@ -21,7 +21,7 @@ use crate::{
         node_metadata::{NodeMetadata, NodeType},
         standard_node::StandardNode,
     },
-    scorecast::scorecast::Scorecast,
+    scorecast::{ais_bigrams::AISBigrams, scorecast::Scorecast},
     settings::{READ_BATCH_SIZE, READ_CALC_RATIO, WRITE_BUFFER_SIZE},
     solver::{
         full_estimate_reader::{FullEstimateReader, IoTask, IoTaskType, TasksData, TasksResult},
@@ -33,8 +33,12 @@ use crate::{
 pub static FULL_ESTIMATE_NODES_SEEN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 pub static SET_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Sets `is_valid_set` on every node of `layouts_to_eval`, and `is_valid` if a valid same-layer parent exists or
+/// score + AIS + scorecast estimate < threshold. `ais_bigrams` must be updated for this layer
+/// (`AISBigrams::update_all`), so its bounds are for the keys still to place.
 pub fn set_full_estimate(
     scorecast: &Scorecast,
+    ais_bigrams: &AISBigrams,
     layouts_to_eval: &Vec<Vec<usize>>,
     directory: &str,
     threshold: f32,
@@ -50,6 +54,9 @@ pub fn set_full_estimate(
     let _enter_full_estimate = span_set_full_estimate.enter();
     let mut layouts_by_sum = layouts_to_eval.clone();
     layouts_by_sum.sort_by_key(|layout| -(layout.iter().sum::<usize>() as isize));
+    // Sum of 100 * AIS / (score + AIS + scorecast estimate) and how many nodes it covers, over the nodes with no
+    // valid parent
+    let ais_share = Mutex::new((0.0f64, 0usize));
 
     for layout in layouts_by_sum {
         let full_estimate_valid_counter: AtomicUsize = AtomicUsize::new(0);
@@ -147,6 +154,7 @@ pub fn set_full_estimate(
                     let writer_sender = writer_sender.clone();
                     let result_receiver = result_receiver.clone();
                     let full_estimate_valid_counter = &full_estimate_valid_counter;
+                    let ais_share = &ais_share;
                     let nodes_to_eval_metadata_arc = nodes_to_eval_metadata_arc.clone();
                     let t = s.spawn(move || {
                         let mut avg_channel_len: f64 = 0.0;
@@ -160,6 +168,8 @@ pub fn set_full_estimate(
                             let n = tasks_received as f64;
                             let len = (result_receiver.len() + 1) as f64;
                             avg_channel_len = (avg_channel_len * (n - 1.0) + len) / n;
+                            // Added to `ais_share` once per task, to keep the lock out of the node loop
+                            let (mut share_sum, mut share_count) = (0.0, 0);
                             for (combo_set, mut nodes) in nodes_to_eval {
                                 let missing_letters = ALPHABET_SET32.difference(combo_set);
                                 for node in &mut nodes {
@@ -189,10 +199,20 @@ pub fn set_full_estimate(
                                         full_estimate_valid_counter
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     } else {
+                                        // AIS: the node's own bigrams with the keys still to place. Neither its
+                                        // score nor the scorecast's pieces count those.
+                                        let ais = ais_bigrams.get_path_score(&node.path);
                                         let score = node.score
+                                            + ais
                                             + scorecast
                                                 .get_score_target_num_keys(node.path.key_set)
                                                 .unwrap_or(0.0);
+                                        // A node with no collisions, AIS or estimate is 0 / 0, which says
+                                        // nothing about AIS
+                                        if score > 0.0 {
+                                            share_sum += 100.0 * ais as f64 / score as f64;
+                                            share_count += 1;
+                                        }
                                         if score < threshold {
                                             node.is_valid = true;
                                             full_estimate_valid_counter
@@ -216,6 +236,11 @@ pub fn set_full_estimate(
                                             .start,
                                     })
                                     .unwrap();
+                            }
+                            if share_count > 0 {
+                                let mut share = ais_share.lock().unwrap();
+                                share.0 += share_sum;
+                                share.1 += share_count;
                             }
                         }
                         (avg_channel_len, tasks_received)
@@ -250,6 +275,19 @@ pub fn set_full_estimate(
         average_reader_channel_fullness = ?average_read_channel_len / result_receiver.capacity().unwrap() as f64,
         average_writer_channel_fullness = ?avg_writer_channel_len / writer_receiver_cap as f64);
         node_data_reader.join();
+    }
+    log_ais_share(ais_share.into_inner().unwrap());
+}
+
+/// Logs the average of 100 * AIS / (score + AIS + scorecast estimate) from `(sum, nodes counted)`, unless no node
+/// was counted
+pub fn log_ais_share((share_sum, share_count): (f64, usize)) {
+    if share_count > 0 {
+        info!(
+            nodes_counted = share_count,
+            avg_ais_percent = share_sum / share_count as f64,
+            "Average AIS share of the full estimate, 100 * AIS / (score + AIS + scorecast estimate)",
+        );
     }
 }
 

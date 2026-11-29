@@ -98,9 +98,10 @@ pub fn solver(config: &SolverConfig) {
             elapsed_set_children_time = ?state.total_elapsed_set_children, layer_completed = layer, "Layer completed"
         );
 
-        // The last layer has no keys left to place, so there is nothing to estimate (Scorecast::update asserts it)
+        // The last layer has no keys left to place, so there is nothing to estimate (Scorecast::update asserts it).
+        // Its nodes have no children, so they need no flags either.
         if layer + 1 < target_num_keys {
-            // First, since the scorecast's base scores include each node's AIS
+            // First, since the scorecast's base scores and the full estimate both add each node's AIS
             state.ais_bigrams.update_all(layer, threshold);
             update_scorecast(
                 layer,
@@ -111,31 +112,33 @@ pub fn solver(config: &SolverConfig) {
                 &state.directory,
                 &config.scorecast_dir,
             );
-        }
-        let full_estimate_start = Instant::now();
-        if config.use_full_estimate2 {
-            let marks = set_full_estimate2(
-                &state.scorecast,
-                &state.next_layouts,
-                &state.directory,
-                threshold,
-                config.full_estimate_cache_bytes,
+            let full_estimate_start = Instant::now();
+            if config.use_full_estimate2 {
+                let marks = set_full_estimate2(
+                    &state.scorecast,
+                    &state.ais_bigrams,
+                    &state.next_layouts,
+                    &state.directory,
+                    threshold,
+                    config.full_estimate_cache_bytes,
+                );
+                info!(layer, ?marks, "Pending marks for layer");
+            } else {
+                set_full_estimate(
+                    &state.scorecast,
+                    &state.ais_bigrams,
+                    &state.next_layouts,
+                    &state.directory,
+                    threshold,
+                );
+            }
+            info!(
+                layer,
+                use_full_estimate2 = config.use_full_estimate2,
+                elapsed = ?full_estimate_start.elapsed(),
+                "Full estimate done"
             );
-            info!(layer, ?marks, "Pending marks for layer");
-        } else {
-            set_full_estimate(
-                &state.scorecast,
-                &state.next_layouts,
-                &state.directory,
-                threshold,
-            );
         }
-        info!(
-            layer,
-            use_full_estimate2 = config.use_full_estimate2,
-            elapsed = ?full_estimate_start.elapsed(),
-            "Full estimate done"
-        );
         state.layouts_to_eval = state.next_layouts.clone();
         state.next_layouts.clear();
         state.layer += 1;
@@ -188,7 +191,7 @@ fn update_scorecast(
         }
     } else {
         info!(layer = layer, "No existing scorecast found, creating a new one");
-        set_scorecast_base_scores(scorecast, ais_bigrams, layouts, directory);
+        set_scorecast_base_scores(layer, scorecast, ais_bigrams, layouts, directory);
         scorecast.update(threshold, true);
         scorecast.save(&scorecast_path);
     }

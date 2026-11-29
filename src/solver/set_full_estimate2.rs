@@ -1,6 +1,9 @@
 use std::{
     cmp::Reverse,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::Instant,
 };
 
@@ -9,22 +12,24 @@ use tracing::{info, span, Level};
 
 use crate::{
     general::set32::Set32,
-    scorecast::scorecast::Scorecast,
+    scorecast::{ais_bigrams::AISBigrams, scorecast::Scorecast},
     settings::READ_BATCH_SIZE,
     solver::{
         pending_marks::{LayerChunks, MarksStats, PendingMarks},
         pipeline::run_pipeline,
+        set_full_estimate::log_ais_share,
     },
 };
 
-/// Same result as `set_full_estimate`: every node gets `is_valid_set`, and `is_valid` if the scorecast allows it or
-/// a valid same-layer parent (one more letter on a key) needs it.
+/// Same result as `set_full_estimate`: every node gets `is_valid_set`, and `is_valid` if score + AIS + scorecast
+/// estimate < threshold or a valid same-layer parent (one more letter on a key) needs it.
 ///
 /// Instead of reading its parents, each valid node marks its children (one letter fewer). Layouts run parents
 /// first, so a chunk's marks are all in before it's evaluated. Marks wait in memory until then, unless the ones
 /// that can be flushed go over `cap_bytes`.
 pub fn set_full_estimate2(
     scorecast: &Scorecast,
+    ais_bigrams: &AISBigrams,
     layouts_to_eval: &Vec<Vec<usize>>,
     directory: &str,
     threshold: f32,
@@ -40,6 +45,9 @@ pub fn set_full_estimate2(
     layouts.sort_by_key(|layout| Reverse(layout.iter().sum::<usize>()));
     let chunks = LayerChunks::load(directory, layouts);
     let mut marks = PendingMarks::new(&chunks, cap_bytes);
+    // Sum of 100 * AIS / (score + AIS + scorecast estimate) and how many nodes it covers, over the nodes no parent
+    // marked
+    let ais_share = Mutex::new((0.0f64, 0usize));
 
     for current in 0..chunks.layouts.len() {
         let start = Instant::now();
@@ -60,6 +68,8 @@ pub fn set_full_estimate2(
             },
             |batch, write_sender| {
                 marks.run_task(|| {
+                    // Added to `ais_share` once per task, to keep the lock out of the node loop
+                    let (mut share_sum, mut share_count) = (0.0, 0);
                     for (combo_set, mut nodes) in batch {
                         let marked = marks.take(combo_set);
                         debug_assert_eq!(
@@ -73,13 +83,25 @@ pub fn set_full_estimate2(
                         for node in &mut nodes {
                             node.is_valid_set = true;
                             // Already valid if a parent marked it, here or in an earlier flush
-                            node.is_valid = node.is_valid
-                                || marked.contains(&node.path.value)
-                                || node.score
+                            if !node.is_valid && !marked.contains(&node.path.value) {
+                                // AIS: the node's own bigrams with the keys still to place. Neither its score
+                                // nor the scorecast's pieces count those.
+                                let ais = ais_bigrams.get_path_score(&node.path);
+                                let score = node.score
+                                    + ais
                                     + scorecast
                                         .get_score_target_num_keys(node.path.key_set)
-                                        .unwrap_or(0.0)
-                                    < threshold;
+                                        .unwrap_or(0.0);
+                                // A node with no collisions, AIS or estimate is 0 / 0, which says nothing
+                                // about AIS
+                                if score > 0.0 {
+                                    share_sum += 100.0 * ais as f64 / score as f64;
+                                    share_count += 1;
+                                }
+                                node.is_valid = score < threshold;
+                            } else {
+                                node.is_valid = true;
+                            }
                             if node.is_valid {
                                 marks.mark_children(&node.path);
                                 nodes_valid.fetch_add(1, Ordering::Relaxed);
@@ -90,6 +112,11 @@ pub fn set_full_estimate2(
                             .expect("Failed to encode nodes");
                         // Only fails if the writer panicked
                         write_sender.send((combo_set, bytes)).unwrap();
+                    }
+                    if share_count > 0 {
+                        let mut share = ais_share.lock().unwrap();
+                        share.0 += share_sum;
+                        share.1 += share_count;
                     }
                 })
             },
@@ -111,6 +138,7 @@ pub fn set_full_estimate2(
         marks.is_empty(),
         "Marks left for chunks that were never evaluated"
     );
+    log_ais_share(ais_share.into_inner().unwrap());
     marks.stats()
 }
 
@@ -281,6 +309,26 @@ pub(crate) mod tests {
         scorecast
     }
 
+    /// AIS bounds (0 to `unit`) for most bigrams of each combo set, so partitions of the same letters get different
+    /// AIS
+    fn filled_ais(directory: &str, layouts: &[&[usize]], unit: f32) -> AISBigrams {
+        let mut ais_bigrams = AISBigrams::new(NUM_KEYS, Set32::EMPTY);
+        let chunks = LayerChunks::load(directory, layouts.iter().map(|l| l.to_vec()).collect());
+        for &combo_set in chunks.metadata.iter().flat_map(|m| m.items.keys()) {
+            for bigram in combo_set.subsets_of_size(2) {
+                if (bigram.0 ^ combo_set.0) % 3 != 0 {
+                    let score = unit * ((bigram.0 ^ combo_set.0) % 5) as f32 / 4.0;
+                    ais_bigrams.insert_bigram_estimate(
+                        bigram,
+                        ALPHABET_SET32.difference(combo_set),
+                        score,
+                    );
+                }
+            }
+        }
+        ais_bigrams
+    }
+
     /// Every file under `dir`, by path relative to it
     fn read_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
@@ -316,7 +364,7 @@ pub(crate) mod tests {
     }
 
     /// Every node file and metadata file must come out byte for byte the same as from set_full_estimate, for every
-    /// threshold, scorecast and cap
+    /// threshold, scorecast, AIS and cap
     #[test]
     fn byte_identical_to_set_full_estimate() {
         let mut capped_freezes = 0;
@@ -327,18 +375,23 @@ pub(crate) mod tests {
             write_layer(template_dir, letters, layout_list);
             let scores = sorted_scores(template_dir, layout_list);
             let median = threshold_for(&scores, 0.5);
-            let scorecasts = [
-                Scorecast::new(NUM_KEYS, Set32::EMPTY),
-                filled_scorecast(template_dir, layout_list, median),
+            let no_ais = || AISBigrams::new(NUM_KEYS, Set32::EMPTY);
+            let estimates = [
+                (Scorecast::new(NUM_KEYS, Set32::EMPTY), no_ais()),
+                (filled_scorecast(template_dir, layout_list, median), no_ais()),
+                (
+                    filled_scorecast(template_dir, layout_list, median),
+                    filled_ais(template_dir, layout_list, median / 8.0),
+                ),
             ];
 
             for pass in [0.0, 0.1, 0.3, 0.7, 1.0] {
                 let threshold = threshold_for(&scores, pass);
-                for (s, scorecast) in scorecasts.iter().enumerate() {
+                for (s, (scorecast, ais_bigrams)) in estimates.iter().enumerate() {
                     let original = tempfile::tempdir().unwrap();
                     let original_dir = original.path().to_str().unwrap();
                     copy_dir(template.path(), original.path());
-                    set_full_estimate(scorecast, &layouts, original_dir, threshold);
+                    set_full_estimate(scorecast, ais_bigrams, &layouts, original_dir, threshold);
                     let expected = read_tree(original.path());
 
                     if pass == 0.3 && s == 0 {
@@ -354,12 +407,18 @@ pub(crate) mod tests {
 
                     // usize::MAX never flushes, 64 B flushes on almost every task, 4 KB now and then
                     for cap in [usize::MAX, 64, 4096] {
-                        let context = format!("{letters}, pass {pass}, scorecast {s}, cap {cap}");
+                        let context = format!("{letters}, pass {pass}, estimates {s}, cap {cap}");
                         let dir = tempfile::tempdir().unwrap();
                         copy_dir(template.path(), dir.path());
                         let directory = dir.path().to_str().unwrap();
-                        let stats =
-                            set_full_estimate2(scorecast, &layouts, directory, threshold, cap);
+                        let stats = set_full_estimate2(
+                            scorecast,
+                            ais_bigrams,
+                            &layouts,
+                            directory,
+                            threshold,
+                            cap,
+                        );
                         assert_same_files(&expected, dir.path(), &context);
                         assert_eq!(stats.pending_bytes, 0, "{context}");
                         if cap == usize::MAX {
@@ -372,6 +431,69 @@ pub(crate) mod tests {
             }
         }
         assert!(capped_freezes > 0, "No capped run flushed");
+    }
+
+    /// A node with no parent layout is valid exactly when score + AIS + scorecast estimate is under the threshold, in
+    /// both versions. The AIS has to make some node invalid, or this only tests the scorecast.
+    #[test]
+    fn ais_counts_toward_the_estimate() {
+        let template = tempfile::tempdir().unwrap();
+        let template_dir = template.path().to_str().unwrap();
+        write_layer(template_dir, LETTERS, &LAYOUTS);
+        let layouts: Vec<Vec<usize>> = LAYOUTS.iter().map(|l| l.to_vec()).collect();
+        let threshold = threshold_for(&sorted_scores(template_dir, &LAYOUTS), 0.5);
+        let scorecast = filled_scorecast(template_dir, &LAYOUTS, threshold);
+        let ais_bigrams = filled_ais(template_dir, &LAYOUTS, threshold / 8.0);
+
+        // [4,2] and [3,3]
+        let no_parents = &LAYOUTS[..2];
+        let chunks = LayerChunks::load(
+            template_dir,
+            no_parents.iter().map(|l| l.to_vec()).collect(),
+        );
+        let mut expected = HashMap::new();
+        let mut invalid_from_ais = 0;
+        for layout in 0..chunks.layouts.len() {
+            let file = chunks.open(layout);
+            for &combo_set in chunks.metadata[layout].items.keys() {
+                for node in chunks.read(&file, layout, combo_set) {
+                    let ais = ais_bigrams.get_path_score(&node.path);
+                    let estimate = scorecast
+                        .get_score_target_num_keys(combo_set)
+                        .unwrap_or(0.0);
+                    let is_valid = node.score + ais + estimate < threshold;
+                    if !is_valid && node.score + estimate < threshold {
+                        invalid_from_ais += 1;
+                    }
+                    expected.insert(node.path.value, (true, is_valid));
+                }
+            }
+        }
+        assert!(invalid_from_ais > 0, "The AIS made no node invalid");
+
+        for version in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir(template.path(), dir.path());
+            let directory = dir.path().to_str().unwrap();
+            if version == 1 {
+                set_full_estimate(&scorecast, &ais_bigrams, &layouts, directory, threshold);
+            } else {
+                set_full_estimate2(
+                    &scorecast,
+                    &ais_bigrams,
+                    &layouts,
+                    directory,
+                    threshold,
+                    usize::MAX,
+                );
+            }
+            assert_eq!(
+                read_flags(directory, no_parents),
+                expected,
+                "set_full_estimate{}",
+                if version == 1 { "" } else { "2" }
+            );
+        }
     }
 
     fn copy_dir(from: &Path, to: &Path) {
@@ -392,6 +514,7 @@ pub(crate) mod tests {
     /// starts from a fresh copy of the same layer and must leave the same bytes on disk as the original's first run.
     fn compare_speed(letters: &str, layout_list: &[&[usize]], runs: usize, pass: f64) {
         let scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
+        let ais_bigrams = AISBigrams::new(NUM_KEYS, Set32::EMPTY);
         let layouts: Vec<Vec<usize>> = layout_list.iter().map(|l| l.to_vec()).collect();
         let template = tempfile::tempdir().unwrap();
         let template_dir = template.path().to_str().unwrap();
@@ -420,10 +543,11 @@ pub(crate) mod tests {
                 let directory = dir.path().to_str().unwrap();
                 let start = Instant::now();
                 match version {
-                    0 => set_full_estimate(&scorecast, &layouts, directory, threshold),
+                    0 => set_full_estimate(&scorecast, &ais_bigrams, &layouts, directory, threshold),
                     1 => {
                         let stats = set_full_estimate2(
                             &scorecast,
+                            &ais_bigrams,
                             &layouts,
                             directory,
                             threshold,
@@ -433,8 +557,14 @@ pub(crate) mod tests {
                     }
                     _ => {
                         let cap = peak / 10;
-                        let stats =
-                            set_full_estimate2(&scorecast, &layouts, directory, threshold, cap);
+                        let stats = set_full_estimate2(
+                            &scorecast,
+                            &ais_bigrams,
+                            &layouts,
+                            directory,
+                            threshold,
+                            cap,
+                        );
                         capped_stats = Some(stats);
                     }
                 }
