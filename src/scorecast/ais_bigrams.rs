@@ -134,8 +134,9 @@ impl AISBigrams {
             .enumerate()
             .map(|(idx, scorecast)| {
                 let _enter = span.enter();
-                // Already one scorecast per thread, so each runs single-threaded
-                let times = scorecast.update(threshold, false);
+                // Not parallel: already one scorecast per thread. Not can_drop: interactions are plain collision
+                // scores, which never drop when a letter is added.
+                let times = scorecast.update(threshold, false, false);
                 let mut done = done.lock().unwrap();
                 *done += 1;
                 debug!(
@@ -377,14 +378,15 @@ mod tests {
         total
     }
 
-    // Runs one real partial-estimate round, which allocates about 1 GB (two dense tables)
+    // Runs one real partial-estimate round. Its letters are at the end of the alphabet, which have the lowest bits,
+    // so the dense tables have 2^5 entries.
     // RUSTFLAGS="-Awarnings" cargo test --release --lib bigram_bound_matches_best_completion -- --nocapture
     #[test]
     fn bigram_bound_matches_best_completion() {
-        // Each pair of c-f on one key, next to an ab key, adds 1
-        let cdef = create_set32_str!("cdef");
+        // Each pair of w-z on one key, next to an ab key, adds 1
+        let wxyz = create_set32_str!("wxyz");
         let mut conditionals: GxHashMap<Set32, Vec<(PartitionId, f64)>> = GxHashMap::default();
-        for pair in cdef.subsets_of_size(2) {
+        for pair in wxyz.subsets_of_size(2) {
             let ab = create_set32_str!("ab");
             conditionals
                 .entry(ab.union(pair))
@@ -394,25 +396,26 @@ mod tests {
         let tree = gen_hm_static_tree32(gen_hm_dyn_tree_new(conditionals));
         let mut preds = GxHashMap::default();
 
-        // Only c-f count, which keeps the DP small
+        // Only w-z count, which keeps the DP small
         let ab = create_set32_str!("ab");
         let threshold = 100.0;
-        let mut bigrams = AISBigrams::new(4, ALPHABET_SET32.difference(cdef));
+        let mut bigrams = AISBigrams::new(4, ALPHABET_SET32.difference(wxyz));
 
         // Layer 0: a lone [ab] has no other keys
         bigrams.update_all(0, threshold);
         // Layer 1: every [ab, k]
-        for size in 2..=cdef.count_ones() {
-            for k in cdef.subsets_of_size(size) {
+        for size in 2..=wxyz.count_ones() {
+            for k in wxyz.subsets_of_size(size) {
                 let score = interaction(vec![ab, k], ab, &mut preds, &tree);
                 bigrams.update_bigram_base_scores(ab, k, score);
             }
         }
         // update_all(1, ..) for ab alone, the other 350 bigrams would each run the DP for nothing
-        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold, false);
+        // Not parallel, not can_drop
+        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold, false, false);
 
-        // [ab, gh] leaves 2 of the 4 keys for cdef. A 3+1 split puts the last letter on its own key.
-        let best = ["cd,ef", "ce,df", "cf,de", "cde", "cdf", "cef", "def"]
+        // [ab, gh] leaves 2 of the 4 keys for wxyz. A 3+1 split puts the last letter on its own key.
+        let best = ["wx,yz", "wy,xz", "wz,xy", "wxy", "wxz", "wyz", "xyz"]
             .into_iter()
             .map(|keys| {
                 let mut keys = create_set32s_vec!(keys);
@@ -422,7 +425,7 @@ mod tests {
             .fold(f32::INFINITY, f32::min);
         assert_eq!(best, 2.0);
 
-        // Pieces add up exactly here, so the bound is tight. A single cdef key (6) or 3 keys (1) would be wrong.
+        // Pieces add up exactly here, so the bound is tight. A single wxyz key (6) or 3 keys (1) would be wrong.
         assert_eq!(
             bigrams.get_bigram_score(ab, create_set32_str!("gh")),
             Some(best)

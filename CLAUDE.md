@@ -136,7 +136,11 @@ For path P with |P| letters:
 - **Lower bound** (`scorecast/scorecast.rs`):
   - `pathkey_scores_by_layer[i]` = the minimum score per letter set over nodes with i+1 keys, padded with singleton letters.
   - `build_hm_par_from_base_scores` combines disjoint letter sets into "min cost to cover set S with k remaining keys". This is admissible because penalties are non-negative and additive.
-  - Each rayon thread allocates a dense `vec![f32; 1<<27]` (512 MB), so memory scales with `SCORECAST_THREAD_NUMS`.
+  - Its DFS visits a set's children (the set plus one later letter) after the set, and passes them a candidate list cut early. The main scorecast's values are score + AIS, which can be lower for a set than for the same set minus a letter, so it runs with `can_drop = true`:
+    - each set cuts the list it passes on with `min_after_table`, the lowest value among the sets visited after it, instead of its own value
+    - the DFS also walks through sets with no value (over the threshold in the previous round) when a later set has one
+  - The AIS bigram scorecasts hold plain collision scores, which never drop, so they pass `can_drop = false` and skip both. `estimate_dfs_matches_brute_force` checks both modes against every pair of sets.
+  - Each rayon thread allocates a dense `vec![f32; 1<<27]` (512 MB), so memory scales with `SCORECAST_THREAD_NUMS`. The dense tables cover the sets up to the highest letter in `letters`, which is `a` (the top bit) in the solver. Tests use letters at the end of the alphabet (low bits), so theirs have a few hundred entries. `can_drop` adds one more 512 MB table per DFS round, shared by the threads.
 
 ## On-disk layout
 

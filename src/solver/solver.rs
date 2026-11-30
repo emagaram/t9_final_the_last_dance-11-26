@@ -192,13 +192,15 @@ fn update_scorecast(
     } else {
         info!(layer = layer, "No existing scorecast found, creating a new one");
         set_scorecast_base_scores(layer, scorecast, ais_bigrams, layouts, directory);
-        let times = scorecast.update(threshold, true);
+        // parallel, and can_drop: base scores are score + AIS, which can drop when a letter is added
+        let times = scorecast.update(threshold, true, true);
         info!(
             layer,
             total = ?times.total,
             pad = ?times.pad,
             prep = ?times.prep,
             dfs = ?times.dfs,
+            min_after = ?times.min_after,
             collect = ?times.collect,
             recorded = times.recorded,
             estimates = times.estimates,
