@@ -45,11 +45,11 @@ fn ad_ce(keys: &[Set32]) -> f32 {
 }
 
 /// tiny_l1's and tiny_l2's bigram scores by hand. "ad"/"ce" is the only interaction between keys. Restricted to its
-/// letters the path is [ac, de], and ac comes first in canonical order (a is the high bit), so it belongs to ac. It
-/// counts only when ac is a key by itself: in [acf, de] it belongs to no key.
+/// letters the path is [ac, de], so ac and de get half each. A half counts only for a key by itself: in [acf, de]
+/// de gets half and no key gets the other.
 fn hand_bigram_score(keys: &[Set32], bigram: Set32) -> f32 {
-    if bigram == create_set32_str!("ac") {
-        ad_ce(keys)
+    if bigram == create_set32_str!("ac") || bigram == create_set32_str!("de") {
+        ad_ce(keys) / 2.0
     } else {
         0.0
     }
@@ -137,8 +137,9 @@ fn tiny_l2_matches_hand_calculation() {
     let layers = read_layers(run.path(), 2);
     assert_hand_scores(&layers);
 
-    // The interaction is scored in the 4 layouts with ac as a key and de on the other key: [ac, de], [bde, ac],
-    // [def, ac] and [bdef, ac] (5 each, under the threshold)
+    // The interaction is scored in the 5 layouts with ac and de on different keys, one of them a key by itself:
+    // [ac, de], [bde, ac], [def, ac], [bdef, ac] and [acf, de] (5 each, under the threshold). [abc, de] and
+    // [abcf, de] cost 17.
     let with_interaction: HashSet<PartitionId> = layers[2]
         .values()
         .filter(|node| {
@@ -148,7 +149,7 @@ fn tiny_l2_matches_hand_calculation() {
         })
         .map(|node| node.path.value)
         .collect();
-    let expected: HashSet<PartitionId> = ["ac,de", "bde,ac", "def,ac", "bdef,ac"]
+    let expected: HashSet<PartitionId> = ["ac,de", "bde,ac", "def,ac", "bdef,ac", "acf,de"]
         .iter()
         .map(|keys| PartitionId::from_keys(&keys.split(',').map(|k| create_set32_str!(k)).collect::<Vec<_>>()))
         .collect();

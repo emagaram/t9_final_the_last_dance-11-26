@@ -40,7 +40,7 @@ Run targeted tests, not the whole suite.
 
 Each env is a folder in `test_envs/`: a committed `env.toml` (alphabet, dictionary, keys, layers, threshold, known layout, local or EC2) and usually its `dict.json`, plus the generated, gitignored `data/`. `src/testing/` loads them (`envs.rs`), generates and loads their test data (`fixture.rs`) and checks solver output against independent references (`checks.rs`):
 - the brute-force `evaluate_arr` for node scores
-- `brute_force_bigram_scores` for each 2-letter key's interaction scores (`PathScores::bigram_totals`), rebuilt from the colliding word pairs with `final_evaluate_bigrams`' assignment rule
+- `brute_force_bigram_scores` for each 2-letter key's interaction scores (`PathScores::bigram_totals`), rebuilt from the colliding word pairs with `final_evaluate_bigrams`' rule: each collision split equally among the 2-letter parts it uses (see the AIS term under *Pruning bounds*)
 - every partition of a tiny alphabet
 - a known-good layout
 
@@ -128,6 +128,7 @@ For path P with |P| letters:
 - Sum `score_by_letter_count` over all "P minus one letter" sub-paths (`all_paths_minus_one`). Removing a letter from a 2-key yields the remaining path twice.
 - Divide bucket k by `|P| − k`. A conditional on k letters appears in exactly that many sub-paths.
 - Get the |P|-letter bucket fresh from `get_intersection_score32` on `hm_static_tree[key_set]`.
+- `final_evaluate_bigrams` (what `set_children` runs) does the same on `PathScores`, which also keeps each 2-letter key's share of the interactions between keys, per letter count. The |P|-letter interactions are split equally among P's 2-letter keys (see the AIS term below).
 
 **Invariant**: every minus-one sub-path must be present in `predecessors_map`, or the node is dropped (`None`). So pruning a node implicitly prunes everything built on it. This is why `set_full_estimate` keeps nodes that have a valid parent.
 
@@ -143,6 +144,10 @@ For path P with |P| letters:
     - the DFS also walks through sets with no value (over the threshold in the previous round) when a later set has one
   - The AIS bigram scorecasts also run with `can_drop = true`. Their values are plain collision scores, but ruling a node out on a missing bound needs the DFS to find every cover, so it doesn't rely on those never dropping. `estimate_dfs_matches_brute_force` checks both modes against every pair of sets.
   - Each rayon thread allocates a dense `vec![f32; 1<<27]` (512 MB), so memory scales with `SCORECAST_THREAD_NUMS`. The dense tables cover the sets up to the highest letter in `letters`, which is `a` (the top bit) in the solver. Tests use letters at the end of the alphabet (low bits), so theirs have a few hundred entries. `can_drop` adds one more 512 MB table per DFS round, shared by the threads. A bigram update holds up to 3, so `AISBigrams::update_all` caps its threads to what fits in available memory.
+- **AIS term** (`scorecast/ais_bigrams.rs`): one scorecast per bigram, bounding the collisions between that bigram and the keys still to place. `get_path_score` adds them up over every 2-letter subset of every key. `set_full_estimate` adds it to the node's score, and `set_scorecast_base_scores` records score + AIS.
+  - Each conditional's weight is split equally among its 2-letter parts: the keys it uses exactly 2 letters of, counting pairs inside bigger keys (`ab` in `abc`). This is **uniform cost partitioning**. One conditional's shares add up to its weight, so adding up the bigram bounds never counts a collision twice. The split is even because each bigram's bound is a minimum over arrangements of the other letters. The old rule gave the whole weight to the alphabetically first part, so a late-letter bigram could never get credit for a collision with an earlier pair, and nodes whose placed letters were late got almost no AIS.
+  - The share is set in the path whose letters are exactly the conditional's letters. There every key it uses is whole, so `final_evaluate_bigrams` divides the trie's score by the number of 2-letter keys. Bigger paths get the same share from their sub-paths, which keeps the |P| − k division right. Parts with 3+ letters get no share, since no bigram's AIS could use it.
+  - A node's `path_scores.by_bigram` keeps only its 2-letter keys' shares. The references (`path_scores_from_conditionals`, `brute_force_bigram_scores`) still divide by every 2-letter part, including pairs inside bigger keys, or they disagree with the DP (`test_final_evaluate_bigrams_pair_in_bigger_key`).
 
 ## On-disk layout
 
@@ -161,6 +166,7 @@ Reads use `pread` (`nix`/`libc`), so the solver is Unix-only. Workers split as `
 
 - **`RESET_DIR = true` wipes `ITERATION_ID/` on every start.** Set it to `false` to resume a run.
 - **`scorecasts/` is not cleared by `RESET_DIR`.** A stale `scorecast_{layer}.bin` is silently loaded. Delete it when you change the threshold, dictionary or `NUM_KEYS`. One built with a lower threshold is missing estimates for covers between the two thresholds, and a missing estimate prunes the node.
+- **Changing how `final_evaluate_bigrams` splits interactions changes the stored `path_scores` and every AIS bound.** Delete `scorecasts/` and regenerate the fixtures with `--force`.
 - **The production trie path is `HM_TRIE`**, and `SOLVER_DICT` is unused. To change the dictionary, regenerate the trie with `cargo run --release --bin make_trie -- DICT.json` (or `make_trie_at`) and update `HM_TRIE`. The solver panics if the trie is missing.
 - **`set_full_estimate` re-encodes node chunks at their original offset**, so a node's encoded size must not change. That's why the flags are two `bool`s rather than `Option<bool>`. Don't add variable-width fields that it mutates.
 - **Path construction must keep canonical key order.** Trie edge lookup is a binary search and symmetry breaking relies on that order. The `#[cfg(debug_assertions)]` checks in `set_children` catch violations (run with `--profile dev-opt`).

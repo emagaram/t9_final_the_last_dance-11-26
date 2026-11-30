@@ -131,9 +131,9 @@ pub fn assert_scores_match<'a>(
 
 /// The reference for `PathScores::bigram_totals`, from the dictionary alone: each 2-letter key of `keys`, in path
 /// order, with the interactions `final_evaluate_bigrams` assigns to it. Each pair of words that collides under `keys`
-/// is a conditional on the letters where they differ, S, costing the less frequent word's frequency. It goes to the
-/// first 2-letter key of `keys` restricted to S (in canonical order), if that restriction has 2 or more keys and that
-/// key isn't part of a bigger key in `keys`.
+/// is a conditional on the letters where they differ, S, costing the less frequent word's frequency. If `keys`
+/// restricted to S has 2 or more keys, the cost is split equally among the restricted keys with exactly 2 letters,
+/// counting pairs inside bigger keys of `keys`. Each of those that is a 2-letter key of `keys` gets its share.
 pub fn brute_force_bigram_scores(freq_list: &FreqList, keys: &[Set32]) -> Vec<(Set32, f64)> {
     let mut path = keys.to_vec();
     path.sort_by(|a, b| compare_letters(*b, *a));
@@ -157,20 +157,21 @@ pub fn brute_force_bigram_scores(freq_list: &FreqList, keys: &[Set32]) -> Vec<(S
                     .zip(other)
                     .filter(|(a, b)| a != b)
                     .fold(Set32::EMPTY, |set, (&a, &b)| set.add(a as u32).add(b as u32));
-                let mut restricted: Vec<Set32> = path
+                let restricted: Vec<Set32> = path
                     .iter()
                     .map(|key| key.intersect(differ))
                     .filter(|key| key.count_ones() >= 2)
                     .collect();
-                if restricted.len() < 2 {
+                let used_bigrams: Vec<Set32> =
+                    restricted.iter().copied().filter(|key| key.count_ones() == 2).collect();
+                if restricted.len() < 2 || used_bigrams.is_empty() {
                     continue;
                 }
-                restricted.sort_by(|a, b| compare_letters(*b, *a));
-                let Some(&first) = restricted.iter().find(|key| key.count_ones() == 2) else {
-                    continue;
-                };
-                if let Some((_, total)) = totals.iter_mut().find(|(bigram, _)| *bigram == first) {
-                    *total += *freq as f64;
+                let share = *freq as f64 / used_bigrams.len() as f64;
+                for bigram in used_bigrams {
+                    if let Some((_, total)) = totals.iter_mut().find(|(key, _)| *key == bigram) {
+                        *total += share;
+                    }
                 }
             }
         }

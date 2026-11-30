@@ -83,8 +83,8 @@ impl AISBigrams {
         Set32::EMPTY.add(lo as u32).add(hi as u32)
     }
 
-    /// Records `score` = interaction of `bigram` with the letters on the other keys, under `other_letters`
-    /// minus the excluded letters.
+    /// Records `score` = the share of the interactions of `bigram` with the letters on the other keys (see
+    /// `final_evaluate_bigrams`), under `other_letters` minus the excluded letters.
     pub fn update_bigram_base_scores(&self, bigram: Set32, other_letters: Set32, score: f32) {
         debug_assert!(other_letters.intersect(bigram).is_empty());
         self.scorecasts[Self::bigram_index(bigram)]
@@ -486,7 +486,7 @@ mod tests {
     // RUSTFLAGS="-Awarnings" cargo test --release --lib bigram_bound_matches_best_completion -- --nocapture
     #[test]
     fn bigram_bound_matches_best_completion() {
-        // Each pair of w-z on one key, next to an ab key, adds 1
+        // Each pair of w-z on one key, next to an ab key, adds 1, half of it to ab
         let wxyz = create_set32_str!("wxyz");
         let mut conditionals: GxHashMap<Set32, Vec<(PartitionId, f64)>> = GxHashMap::default();
         for pair in wxyz.subsets_of_size(2) {
@@ -526,9 +526,9 @@ mod tests {
                 interaction(keys, ab, &mut preds, &tree)
             })
             .fold(f32::INFINITY, f32::min);
-        assert_eq!(best, 2.0);
+        assert_eq!(best, 1.0);
 
-        // Pieces add up exactly here, so the bound is tight. A single wxyz key (6) or 3 keys (1) would be wrong.
+        // Pieces add up exactly here, so the bound is tight. A single wxyz key (3) or 3 keys (0.5) would be wrong.
         assert_eq!(
             bigrams.get_bigram_score(ab, create_set32_str!("gh")),
             Some(best)

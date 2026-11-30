@@ -156,9 +156,15 @@ fn get_bigrams(ordered_path: &[Set32]) -> Vec<Set32> {
     res
 }
 
-/// Same as `final_evaluate`, but also tracks the interactions between keys per bigram. Each interaction is
-/// assigned only to the first key it uses exactly 2 letters of, so adding up bigrams never double counts. It isn't
-/// counted if there is no such key, or if that key has more letters in `path`.
+/// Same as `final_evaluate`, but also tracks the interactions between keys per bigram. Each interaction is split
+/// equally among the keys it uses exactly 2 letters of (uniform cost partitioning), so its shares add up to its
+/// score and adding up bigrams never double counts. Only the shares of the 2-letter keys of `path` are kept: in
+/// [abc, de], an interaction using ab and de gives half to de, and the other half belongs to the pair ab, which
+/// isn't a key here. An interaction that uses exactly 2 letters of no key isn't counted.
+///
+/// The share is set in the path with exactly the interaction's letters, where the keys it uses are whole, so the
+/// new interactions are divided by the number of 2-letter keys. Adding letters it doesn't use leaves the letters it
+/// uses of each key the same, so bigger paths get the same share from their sub-paths.
 pub fn final_evaluate_bigrams(
     path: &[Set32],
     path_key: Set32,
@@ -198,28 +204,29 @@ pub fn final_evaluate_bigrams(
     // The conditionals that use every letter of the path
     let add = get_intersection_score32(path, path_key, letter_idx_map, hm_static_tree) as f64;
 
-    // ab cd: save ab: I(ab cd) = 0.1
-    // ab ef: save ab: I(ab ef) = 0.2
-    // cd ef: save cd: I(cd ef) = 0.5
-    // ab cd ef: save ab I(ab cd ef) = 0.02
+    // ab cd: I(ab cd) = 0.1, half each to ab and cd
+    // ab ef: I(ab ef) = 0.2, half each to ab and ef
+    // cd ef: I(cd ef) = 0.5, half each to cd and ef
+    // ab cd ef: I(ab cd ef) = 0.02, a third each
     /*
        fetch: [ab cd e] [ab cd f] [ab c ef] [ab d ef] [b cd ef] [a cd ef]
-       bigram scores from prev:
-       ab: [4: 0.1+0.1 (ab cd) + 0.2+0.2 (ab ef) = 0.6] Divide by 6 - 4 = 2 => 0.3
-       cd: [4: 0.5+0.5 (cd ef) = 1.0] Divide by 2 => 0.5
+       bigram scores from prev, each 4-letter interaction in 6 - 4 = 2 of them:
+       ab: [4: 2 * (0.05 (ab cd) + 0.1 (ab ef)) = 0.3] Divide by 2 => 0.15
+       cd: [4: 2 * (0.05 (ab cd) + 0.25 (cd ef)) = 0.6] Divide by 2 => 0.3
+       ef: [4: 2 * (0.1 (ab ef) + 0.25 (cd ef)) = 0.7] Divide by 2 => 0.35
 
-       Calculate get_intersection_score32 and add it to ab:
-       ab: [
-           4: 0.3
-           6: 0.02 (ab cd ef)
-       ] => 0.32
-        ab + cd = .82, exactly as planned WOOOOOOOOOO!!!
+       Calculate get_intersection_score32 and split it among the 3 bigrams:
+       ab: [4: 0.15, 6: 0.02 / 3]
+       cd: [4: 0.3, 6: 0.02 / 3]
+       ef: [4: 0.35, 6: 0.02 / 3]
+       ab + cd + ef = 0.82, the whole path
     */
     scores.by_letter_count[num_chars_in_path - 2] = add;
     // A lone key has nothing to interact with
-    if path.len() > 1 && add > 0.0 {
-        if let Some((_, first_bg_scores)) = scores.by_bigram.first_mut() {
-            first_bg_scores.push((num_chars_in_path as u8, add));
+    if path.len() > 1 && add > 0.0 && !scores.by_bigram.is_empty() {
+        let share = add / scores.by_bigram.len() as f64;
+        for (_, bg_scores) in scores.by_bigram.iter_mut() {
+            bg_scores.push((num_chars_in_path as u8, share));
         }
     }
 
@@ -465,23 +472,26 @@ mod tests {
                 }
                 scores.by_letter_count[bucket] += weight;
                 // What the conditional uses of each key. Several groups can be on one key.
-                let mut used: Vec<Set32> = path
+                let used: Vec<Set32> = path
                     .iter()
                     .map(|key| key.intersect(*letters))
                     .filter(|used| !used.is_empty())
                     .collect();
-                used.sort_by(|a, b| compare_letters(*b, *a));
-                let first_bigram = used.iter().find(|used| used.count_ones() == 2);
-                if used.len() < 2 || first_bigram.is_none() {
+                // Pairs inside bigger keys get a share too, they just aren't keys here
+                let used_bigrams: Vec<Set32> =
+                    used.iter().copied().filter(|used| used.count_ones() == 2).collect();
+                if used.len() < 2 || used_bigrams.is_empty() {
                     continue;
                 }
-                let first_bigram = first_bigram.unwrap();
-                let by_bigram = &mut scores.by_bigram;
-                if let Some((_, pairs)) = by_bigram.iter_mut().find(|(b, _)| b == first_bigram) {
-                    let num_letters = letters.count_ones() as u8;
-                    match pairs.iter_mut().find(|(k, _)| *k == num_letters) {
-                        Some((_, total)) => *total += weight,
-                        None => pairs.push((num_letters, *weight)),
+                let share = weight / used_bigrams.len() as f64;
+                let num_letters = letters.count_ones() as u8;
+                for bigram in used_bigrams {
+                    let by_bigram = &mut scores.by_bigram;
+                    if let Some((_, pairs)) = by_bigram.iter_mut().find(|(b, _)| *b == bigram) {
+                        match pairs.iter_mut().find(|(k, _)| *k == num_letters) {
+                            Some((_, total)) => *total += share,
+                            None => pairs.push((num_letters, share)),
+                        }
                     }
                 }
             }
@@ -538,16 +548,39 @@ mod tests {
         let scores = dp_path_scores(&path, &mut HashMap::default(), &hm_static_tree);
 
         let (ab, cd, ef) = (path[0], path[1], path[2]);
-        assert_pairs_close(
-            scores.bigram_scores(ab).unwrap(),
-            &[(4, 0.3), (6, 0.02)],
-            "ab",
-        );
-        assert_pairs_close(scores.bigram_scores(cd).unwrap(), &[(4, 0.5)], "cd");
-        assert_pairs_close(scores.bigram_scores(ef).unwrap(), &[], "ef");
+        let third = 0.02 / 3.0;
+        assert_pairs_close(scores.bigram_scores(ab).unwrap(), &[(4, 0.15), (6, third)], "ab");
+        assert_pairs_close(scores.bigram_scores(cd).unwrap(), &[(4, 0.3), (6, third)], "cd");
+        assert_pairs_close(scores.bigram_scores(ef).unwrap(), &[(4, 0.35), (6, third)], "ef");
         let bigrams_sum: f32 = scores.bigram_totals().map(|(_, total)| total).sum();
         assert_close(bigrams_sum as f64, 0.82, "ab + cd + ef");
         assert_close(scores.total() as f64, 0.82, "whole path");
+    }
+
+    /// A pair inside a bigger key still takes its share: in [abc, de], an interaction using ab and de gives de half,
+    /// not all of it. The other half is for the AIS of ab.
+    #[test]
+    fn test_final_evaluate_bigrams_pair_in_bigger_key() {
+        let mut conditionals: HashMap<Set32, Vec<(PartitionId, f64)>> = HashMap::default();
+        let groups = create_set32s_vec!("ab,de");
+        conditionals.insert(
+            create_set32_str!("abde"),
+            vec![(PartitionId::from_keys(&groups), 0.4)],
+        );
+        let hm_static_tree = gen_hm_static_tree32(gen_hm_dyn_tree_new(conditionals.clone()));
+
+        let path = canonical_path("abc,de");
+        let scores = dp_path_scores(&path, &mut HashMap::default(), &hm_static_tree);
+        let de = create_set32_str!("de");
+        assert_pairs_close(scores.bigram_scores(de).unwrap(), &[(4, 0.2)], "de");
+        // The reference has to count ab too
+        let expected = path_scores_from_conditionals(&path, &conditionals);
+        assert_pairs_close(
+            scores.bigram_scores(de).unwrap(),
+            expected.bigram_scores(de).unwrap(),
+            "de vs reference",
+        );
+        assert_close(scores.total() as f64, 0.4, "whole path");
     }
 
     // RUSTFLAGS="-Awarnings" cargo test --release test_final_evaluate_bigrams_vs_conditionals -- --nocapture
