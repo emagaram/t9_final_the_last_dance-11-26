@@ -22,8 +22,8 @@ use crate::{
 };
 
 /// Same result as `set_full_estimate`: every node gets `is_valid_set`, and `is_valid` if score + AIS + scorecast
-/// estimate < threshold or a valid same-layer parent (one more letter on a key) needs it. A node with no estimate
-/// is invalid unless a parent needs it.
+/// estimate < threshold or a valid same-layer parent (one more letter on a key) needs it. A node with no estimate,
+/// or one the AIS rules out (`AISBigrams::get_path_score` is None), is invalid unless a parent needs it.
 ///
 /// Instead of reading its parents, each valid node marks its children (one letter fewer). Layouts run parents
 /// first, so a chunk's marks are all in before it's evaluated. Marks wait in memory until then, unless the ones
@@ -47,8 +47,8 @@ pub fn set_full_estimate2(
     let chunks = LayerChunks::load(directory, layouts);
     let mut marks = PendingMarks::new(&chunks, cap_bytes);
     // Sum of 100 * AIS / (score + AIS + scorecast estimate) and how many nodes it covers, over the nodes no parent
-    // marked that have an estimate
-    let ais_share = Mutex::new((0.0f64, 0usize));
+    // marked that have an estimate, and how many of those the AIS ruled out
+    let ais_share = Mutex::new((0.0f64, 0usize, 0usize));
 
     for current in 0..chunks.layouts.len() {
         let start = Instant::now();
@@ -70,7 +70,7 @@ pub fn set_full_estimate2(
             |batch, write_sender| {
                 marks.run_task(|| {
                     // Added to `ais_share` once per task, to keep the lock out of the node loop
-                    let (mut share_sum, mut share_count) = (0.0, 0);
+                    let (mut share_sum, mut share_count, mut ruled_out) = (0.0, 0, 0);
                     for (combo_set, mut nodes) in batch {
                         let marked = marks.take(combo_set);
                         debug_assert_eq!(
@@ -92,16 +92,20 @@ pub fn set_full_estimate2(
                                 scorecast.get_score_target_num_keys(node.path.key_set)
                             {
                                 // AIS: the node's own bigrams with the keys still to place. Neither its score
-                                // nor the scorecast's pieces count those.
-                                let ais = ais_bigrams.get_path_score(&node.path);
-                                let score = node.score + ais + estimate;
-                                // A node with no collisions, AIS or estimate is 0 / 0, which says nothing
-                                // about AIS
-                                if score > 0.0 {
-                                    share_sum += 100.0 * ais as f64 / score as f64;
-                                    share_count += 1;
+                                // nor the scorecast's pieces count those. None: a bigram's bounds put every
+                                // layout with these keys over the threshold, so it stays invalid.
+                                if let Some(ais) = ais_bigrams.get_path_score(&node.path) {
+                                    let score = node.score + ais + estimate;
+                                    // A node with no collisions, AIS or estimate is 0 / 0, which says nothing
+                                    // about AIS
+                                    if score > 0.0 {
+                                        share_sum += 100.0 * ais as f64 / score as f64;
+                                        share_count += 1;
+                                    }
+                                    node.is_valid = score < threshold;
+                                } else {
+                                    ruled_out += 1;
                                 }
-                                node.is_valid = score < threshold;
                             }
                             if node.is_valid {
                                 marks.mark_children(&node.path);
@@ -114,10 +118,11 @@ pub fn set_full_estimate2(
                         // Only fails if the writer panicked
                         write_sender.send((combo_set, bytes)).unwrap();
                     }
-                    if share_count > 0 {
+                    if share_count > 0 || ruled_out > 0 {
                         let mut share = ais_share.lock().unwrap();
                         share.0 += share_sum;
                         share.1 += share_count;
+                        share.2 += ruled_out;
                     }
                 })
             },
@@ -389,6 +394,9 @@ pub(crate) mod tests {
             let scores = sorted_scores(template_dir, layout_list);
             let median = threshold_for(&scores, 0.5);
             let no_ais = || AISBigrams::new(NUM_KEYS, Set32::EMPTY);
+            // Updated for the layer of these layouts' nodes, so a bigram with no bound rules its node out
+            let mut updated_ais = filled_ais(template_dir, layout_list, median / 8.0);
+            updated_ais.mark_updated(layout_list[0].len() - 1);
             let estimates = [
                 (zero_scorecast(template_dir, layout_list), no_ais()),
                 (
@@ -398,6 +406,10 @@ pub(crate) mod tests {
                 (
                     filled_scorecast(template_dir, layout_list, median),
                     filled_ais(template_dir, layout_list, median / 8.0),
+                ),
+                (
+                    filled_scorecast(template_dir, layout_list, median),
+                    updated_ais,
                 ),
             ];
 
@@ -449,9 +461,10 @@ pub(crate) mod tests {
         assert!(capped_freezes > 0, "No capped run flushed");
     }
 
-    /// A node with no parent layout is valid exactly when it has a scorecast estimate and score + AIS + estimate is
-    /// under the threshold, in both versions. The AIS and a missing estimate each have to make some node invalid
-    /// that would be valid without them, or this doesn't test them.
+    /// A node with no parent layout is valid exactly when it has a scorecast estimate, the AIS doesn't rule it out,
+    /// and score + AIS + estimate is under the threshold, in both versions. The AIS (never updated), a missing
+    /// estimate and a ruled-out node (AIS updated) each have to make some node invalid that would be valid without
+    /// them, or this doesn't test them.
     #[test]
     fn nodes_without_parents_follow_the_estimate() {
         let template = tempfile::tempdir().unwrap();
@@ -460,7 +473,6 @@ pub(crate) mod tests {
         let layouts: Vec<Vec<usize>> = LAYOUTS.iter().map(|l| l.to_vec()).collect();
         let threshold = threshold_for(&sorted_scores(template_dir, &LAYOUTS), 0.5);
         let scorecast = filled_scorecast(template_dir, &LAYOUTS, threshold);
-        let ais_bigrams = filled_ais(template_dir, &LAYOUTS, threshold / 8.0);
 
         // [4,2] and [3,3]
         let no_parents = &LAYOUTS[..2];
@@ -468,60 +480,87 @@ pub(crate) mod tests {
             template_dir,
             no_parents.iter().map(|l| l.to_vec()).collect(),
         );
-        let mut expected = HashMap::new();
-        let (mut invalid_from_ais, mut invalid_from_missing) = (0, 0);
-        for layout in 0..chunks.layouts.len() {
-            let file = chunks.open(layout);
-            for &combo_set in chunks.metadata[layout].items.keys() {
-                for node in chunks.read(&file, layout, combo_set) {
-                    let ais = ais_bigrams.get_path_score(&node.path);
-                    let is_valid = match scorecast.get_score_target_num_keys(combo_set) {
-                        Some(estimate) => {
-                            let is_valid = node.score + ais + estimate < threshold;
-                            if !is_valid && node.score + estimate < threshold {
-                                invalid_from_ais += 1;
+        // Never updated, a bigram with no bound adds 0. Updated for layer 1 (these 2-key nodes), it rules the node
+        // out: they leave at least 21 letters for 8 keys.
+        for updated in [false, true] {
+            let mut ais_bigrams = filled_ais(template_dir, &LAYOUTS, threshold / 8.0);
+            if updated {
+                ais_bigrams.mark_updated(1);
+            }
+            let mut expected = HashMap::new();
+            let (mut invalid_from_ais, mut invalid_from_missing, mut invalid_from_ruled_out) =
+                (0, 0, 0);
+            for layout in 0..chunks.layouts.len() {
+                let file = chunks.open(layout);
+                for &combo_set in chunks.metadata[layout].items.keys() {
+                    for node in chunks.read(&file, layout, combo_set) {
+                        let ais = ais_bigrams.get_path_score(&node.path);
+                        let is_valid = match (scorecast.get_score_target_num_keys(combo_set), ais) {
+                            (Some(estimate), Some(ais)) => {
+                                let is_valid = node.score + ais + estimate < threshold;
+                                if !is_valid && node.score + estimate < threshold {
+                                    invalid_from_ais += 1;
+                                }
+                                is_valid
                             }
-                            is_valid
-                        }
-                        None => {
-                            if node.score + ais < threshold {
-                                invalid_from_missing += 1;
+                            (Some(estimate), None) => {
+                                if node.score + estimate < threshold {
+                                    invalid_from_ruled_out += 1;
+                                }
+                                false
                             }
-                            false
-                        }
-                    };
-                    expected.insert(node.path.value, (true, is_valid));
+                            (None, ais) => {
+                                if node.score + ais.unwrap_or(0.0) < threshold {
+                                    invalid_from_missing += 1;
+                                }
+                                false
+                            }
+                        };
+                        expected.insert(node.path.value, (true, is_valid));
+                    }
                 }
             }
-        }
-        assert!(invalid_from_ais > 0, "The AIS made no node invalid");
-        assert!(
-            invalid_from_missing > 0,
-            "A missing estimate made no node invalid"
-        );
-
-        for version in [1, 2] {
-            let dir = tempfile::tempdir().unwrap();
-            copy_dir(template.path(), dir.path());
-            let directory = dir.path().to_str().unwrap();
-            if version == 1 {
-                set_full_estimate(&scorecast, &ais_bigrams, &layouts, directory, threshold);
-            } else {
-                set_full_estimate2(
-                    &scorecast,
-                    &ais_bigrams,
-                    &layouts,
-                    directory,
-                    threshold,
-                    usize::MAX,
+            let context = format!("AIS updated {updated}");
+            // Updated, a node with a bigram that has no bound is ruled out first, and the rest happen to stay under
+            if !updated {
+                assert!(
+                    invalid_from_ais > 0,
+                    "{context}: the AIS made no node invalid"
                 );
             }
-            assert_eq!(
-                read_flags(directory, no_parents),
-                expected,
-                "set_full_estimate{}",
-                if version == 1 { "" } else { "2" }
+            assert!(
+                invalid_from_missing > 0,
+                "{context}: a missing estimate made no node invalid"
             );
+            assert_eq!(
+                invalid_from_ruled_out > 0,
+                updated,
+                "{context}: nodes only invalid because the AIS ruled them out: {invalid_from_ruled_out}"
+            );
+
+            for version in [1, 2] {
+                let dir = tempfile::tempdir().unwrap();
+                copy_dir(template.path(), dir.path());
+                let directory = dir.path().to_str().unwrap();
+                if version == 1 {
+                    set_full_estimate(&scorecast, &ais_bigrams, &layouts, directory, threshold);
+                } else {
+                    set_full_estimate2(
+                        &scorecast,
+                        &ais_bigrams,
+                        &layouts,
+                        directory,
+                        threshold,
+                        usize::MAX,
+                    );
+                }
+                assert_eq!(
+                    read_flags(directory, no_parents),
+                    expected,
+                    "{context}, set_full_estimate{}",
+                    if version == 1 { "" } else { "2" }
+                );
+            }
         }
     }
 

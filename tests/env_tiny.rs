@@ -263,3 +263,8 @@ fn tiny_l2_matches_brute_force() {
 fn tiny_random_matches_brute_force() {
     assert_matches_brute_force(&TestEnv::load("tiny_random"));
 }
+
+#[test]
+fn tiny_excluded_matches_brute_force() {
+    assert_matches_brute_force(&TestEnv::load("tiny_excluded"));
+}

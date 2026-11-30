@@ -51,6 +51,7 @@ Each env is a folder in `test_envs/`: a committed `env.toml` (alphabet, dictiona
 |---|---|---|---|---|---|
 | `tiny_l1`, `tiny_l2` | `--features tiny` | 5 words, scores and bigram scores hand-checked | 2 | 1, 2 (complete) | none: solved fresh in a tempdir per test |
 | `tiny_random` | `--features tiny` | 40 seeded random words | 3 | 3 (complete) | none |
+| `tiny_excluded` | `--features tiny` | tiny_random's words plus ac, bd; `f` excluded from the AIS bigrams, so both kinds of missing bigram bound happen | 3 | 3 (complete) | none |
 | `l1_20k` | default | `word_freq_20000.json`, threshold = best_10.txt's 20k layout + ε | 10 | 1 | `data/`, EC2 (tests are `#[ignore]`) |
 | `l2_20k` | default | same | 10 | 2 | `data/`, EC2 (tests are `#[ignore]`) |
 
@@ -113,6 +114,7 @@ cargo test --release --test env_fixtures -- --ignored                # on EC2; f
    - some valid same-layer parent (the same path with one more letter on some key) exists, or
    - `score + ais_bigrams.get_path_score(path) + scorecast.get_score_target_num_keys(key_set) < threshold`. The AIS term covers collisions between the node's own bigrams and the keys still to place; neither the node's score nor the scorecast's pieces count those. It logs the average of 100 × AIS / (that sum) over the nodes it checks.
    - A node with no estimate is invalid unless it has a valid parent. The scorecast only writes covers that sum to at most the threshold, so a missing estimate means every cover of the unused letters is over it.
+   - So is a node the AIS rules out (`get_path_score` returns None). A bigram with no bound rules its node out when its scorecast was updated and the node's unused, non-excluded letters can fill the keys left: then every layout with the node's keys puts that bigram over the threshold. With fewer letters than keys, some keys can hold only excluded letters, so the bigram adds 0. `set_scorecast_base_scores` skips ruled-out nodes. Both log `nodes_ruled_out`.
    - With `USE_FULL_ESTIMATE2`, `solver/set_full_estimate2.rs` computes the same flags in reverse: each valid node marks its same-layer children (one letter fewer). Marks wait in memory (`solver/pending_marks.rs`) until the child chunk is evaluated. If the marks that can be flushed exceed `FULL_ESTIMATE_CACHE_BYTES`, the workers freeze and those marks are written to disk.
 5. Set `layouts_to_eval = next_layouts`, increment `layer`, and `state.save()`. Repeat while `layer < config.num_layers` (`target_num_keys` in production). A later call with a higher `num_layers` resumes from `progress.bin`.
 6. **`save_best_solution`** (`solver/best_solution.rs`) runs after the loop, on every call. It writes the lowest-scoring complete layout to `{directory}/best.json`.
@@ -139,8 +141,8 @@ For path P with |P| letters:
   - Its DFS visits a set's children (the set plus one later letter) after the set, and passes them a candidate list cut early. The main scorecast's values are score + AIS, which can be lower for a set than for the same set minus a letter, so it runs with `can_drop = true`:
     - each set cuts the list it passes on with `min_after_table`, the lowest value among the sets visited after it, instead of its own value
     - the DFS also walks through sets with no value (over the threshold in the previous round) when a later set has one
-  - The AIS bigram scorecasts hold plain collision scores, which never drop, so they pass `can_drop = false` and skip both. `estimate_dfs_matches_brute_force` checks both modes against every pair of sets.
-  - Each rayon thread allocates a dense `vec![f32; 1<<27]` (512 MB), so memory scales with `SCORECAST_THREAD_NUMS`. The dense tables cover the sets up to the highest letter in `letters`, which is `a` (the top bit) in the solver. Tests use letters at the end of the alphabet (low bits), so theirs have a few hundred entries. `can_drop` adds one more 512 MB table per DFS round, shared by the threads.
+  - The AIS bigram scorecasts also run with `can_drop = true`. Their values are plain collision scores, but ruling a node out on a missing bound needs the DFS to find every cover, so it doesn't rely on those never dropping. `estimate_dfs_matches_brute_force` checks both modes against every pair of sets.
+  - Each rayon thread allocates a dense `vec![f32; 1<<27]` (512 MB), so memory scales with `SCORECAST_THREAD_NUMS`. The dense tables cover the sets up to the highest letter in `letters`, which is `a` (the top bit) in the solver. Tests use letters at the end of the alphabet (low bits), so theirs have a few hundred entries. `can_drop` adds one more 512 MB table per DFS round, shared by the threads. A bigram update holds up to 3, so `AISBigrams::update_all` caps its threads to what fits in available memory.
 
 ## On-disk layout
 

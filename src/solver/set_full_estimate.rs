@@ -34,7 +34,8 @@ pub static FULL_ESTIMATE_NODES_SEEN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 pub static SET_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets `is_valid_set` on every node of `layouts_to_eval`, and `is_valid` if a valid same-layer parent exists or
-/// score + AIS + scorecast estimate < threshold. A node with no estimate is invalid unless it has a valid parent.
+/// score + AIS + scorecast estimate < threshold. A node with no estimate, or one the AIS rules out
+/// (`AISBigrams::get_path_score` is None), is invalid unless it has a valid parent.
 /// `ais_bigrams` must be updated for this layer (`AISBigrams::update_all`), so its bounds are for the keys still to
 /// place.
 pub fn set_full_estimate(
@@ -56,8 +57,8 @@ pub fn set_full_estimate(
     let mut layouts_by_sum = layouts_to_eval.clone();
     layouts_by_sum.sort_by_key(|layout| -(layout.iter().sum::<usize>() as isize));
     // Sum of 100 * AIS / (score + AIS + scorecast estimate) and how many nodes it covers, over the nodes with no
-    // valid parent and an estimate
-    let ais_share = Mutex::new((0.0f64, 0usize));
+    // valid parent and an estimate, and how many of those the AIS ruled out
+    let ais_share = Mutex::new((0.0f64, 0usize, 0usize));
 
     for layout in layouts_by_sum {
         let full_estimate_valid_counter: AtomicUsize = AtomicUsize::new(0);
@@ -170,7 +171,7 @@ pub fn set_full_estimate(
                             let len = (result_receiver.len() + 1) as f64;
                             avg_channel_len = (avg_channel_len * (n - 1.0) + len) / n;
                             // Added to `ais_share` once per task, to keep the lock out of the node loop
-                            let (mut share_sum, mut share_count) = (0.0, 0);
+                            let (mut share_sum, mut share_count, mut ruled_out) = (0.0, 0, 0);
                             for (combo_set, mut nodes) in nodes_to_eval {
                                 let missing_letters = ALPHABET_SET32.difference(combo_set);
                                 for node in &mut nodes {
@@ -206,19 +207,25 @@ pub fn set_full_estimate(
                                             .get_score_target_num_keys(node.path.key_set)
                                     {
                                         // AIS: the node's own bigrams with the keys still to place. Neither its
-                                        // score nor the scorecast's pieces count those.
-                                        let ais = ais_bigrams.get_path_score(&node.path);
-                                        let score = node.score + ais + estimate;
-                                        // A node with no collisions, AIS or estimate is 0 / 0, which says
-                                        // nothing about AIS
-                                        if score > 0.0 {
-                                            share_sum += 100.0 * ais as f64 / score as f64;
-                                            share_count += 1;
-                                        }
-                                        if score < threshold {
-                                            node.is_valid = true;
-                                            full_estimate_valid_counter
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        // score nor the scorecast's pieces count those. None: a bigram's bounds
+                                        // put every layout with these keys over the threshold, so it stays invalid.
+                                        if let Some(ais) = ais_bigrams.get_path_score(&node.path) {
+                                            let score = node.score + ais + estimate;
+                                            // A node with no collisions, AIS or estimate is 0 / 0, which says
+                                            // nothing about AIS
+                                            if score > 0.0 {
+                                                share_sum += 100.0 * ais as f64 / score as f64;
+                                                share_count += 1;
+                                            }
+                                            if score < threshold {
+                                                node.is_valid = true;
+                                                full_estimate_valid_counter.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        } else {
+                                            ruled_out += 1;
                                         }
                                     }
                                 }
@@ -239,10 +246,11 @@ pub fn set_full_estimate(
                                     })
                                     .unwrap();
                             }
-                            if share_count > 0 {
+                            if share_count > 0 || ruled_out > 0 {
                                 let mut share = ais_share.lock().unwrap();
                                 share.0 += share_sum;
                                 share.1 += share_count;
+                                share.2 += ruled_out;
                             }
                         }
                         (avg_channel_len, tasks_received)
@@ -281,13 +289,16 @@ pub fn set_full_estimate(
     log_ais_share(ais_share.into_inner().unwrap());
 }
 
-/// Logs the average of 100 * AIS / (score + AIS + scorecast estimate) from `(sum, nodes counted)`, unless no node
-/// was counted
-pub fn log_ais_share((share_sum, share_count): (f64, usize)) {
-    if share_count > 0 {
+/// Logs the average of 100 * AIS / (score + AIS + scorecast estimate) and the nodes the AIS ruled out, from
+/// `(sum, nodes counted, nodes ruled out)`, unless no node was counted or ruled out
+pub fn log_ais_share((share_sum, share_count, ruled_out): (f64, usize, usize)) {
+    if share_count > 0 || ruled_out > 0 {
         info!(
             nodes_counted = share_count,
             avg_ais_percent = share_sum / share_count as f64,
+            // Invalid unless a parent needs them: a bigram's bounds put every layout with their keys over the
+            // threshold
+            nodes_ruled_out = ruled_out,
             "Average AIS share of the full estimate, 100 * AIS / (score + AIS + scorecast estimate)",
         );
     }

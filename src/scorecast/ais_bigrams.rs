@@ -10,12 +10,15 @@ use tracing::{debug, info, Span};
 use crate::{
     general::{key_path::KeyPath, set32::Set32},
     globals::NUM_LETTERS,
-    scorecast::scorecast::{Scorecast, ScorecastEncodeable, UpdateTimes},
+    scorecast::scorecast::{threads_that_fit, Scorecast, ScorecastEncodeable, UpdateTimes},
     util::set32_to_string,
 };
 
 const NUM_BIGRAMS: usize = NUM_LETTERS * (NUM_LETTERS - 1) / 2;
 
+/// AIS stands for Additional Intersection Score. This object stores
+/// the minimum additional score a bigram has from its intersection with the "unknown" part
+/// of the keyboard that has yet to be added.
 #[derive(Debug, Clone)]
 pub struct AISBigrams {
     scorecasts: [Scorecast; NUM_BIGRAMS],
@@ -88,19 +91,47 @@ impl AISBigrams {
             .update_current_base_scores(other_letters, score);
     }
     /// Lower bound on the interaction of `bigram` with the keys still to be placed, given `other_letters` on the
-    /// other placed keys.
+    /// other placed keys. None if every way to place them puts it over the threshold, so no layout under the
+    /// threshold has these keys.
+    ///
+    /// With no estimate, that only follows when the scorecast was updated and the unused letters (without the
+    /// excluded ones) can fill the keys left. Then any layout under the threshold gives a cover the estimates
+    /// include: take the excluded letters off its other keys, split single letters off until there is one group per
+    /// key, and every piece of groups is a sub-layout the solver recorded. Otherwise the keys left can hold only
+    /// excluded letters, and the bound is 0.
     pub fn get_bigram_score(&self, bigram: Set32, other_letters: Set32) -> Option<f32> {
-        self.scorecasts[Self::bigram_index(bigram)]
-            .get_score_target_num_keys(other_letters.union(bigram))
+        let scorecast = &self.scorecasts[Self::bigram_index(bigram)];
+        let placed = other_letters.union(bigram);
+        if let Some(score) = scorecast.get_score_target_num_keys(placed) {
+            return Some(score);
+        }
+        let can_fill_keys = scorecast.keys_to_place().is_some_and(|keys| {
+            keys > 0 && scorecast.unused_letters(placed).count_ones() as usize >= keys
+        });
+        if can_fill_keys {
+            None
+        } else {
+            Some(0.0)
+        }
     }
 
     /// AIS of `path`: the sum of `get_bigram_score` over every bigram within each key, e.g. ABC DE -> AB, AC, BC,
-    /// DE. A bigram with no bound adds 0.
-    pub fn get_path_score(&self, path: &KeyPath) -> f32 {
+    /// DE. None if a bigram's bound rules out every layout under the threshold that has `path`'s keys.
+    pub fn get_path_score(&self, path: &KeyPath) -> Option<f32> {
+        // The bounds are for the keys left after `update_all`'s layer, so they only fit that layer's nodes
+        let scorecast = &self.scorecasts[0];
+        if let Some(keys) = scorecast.keys_to_place() {
+            assert_eq!(
+                keys + path.keys.len(),
+                scorecast.target_num_keys + 1,
+                "AIS bounds are for nodes with {} keys",
+                scorecast.target_num_keys + 1 - keys
+            );
+        }
         path.keys
             .iter()
             .flat_map(|key| key.subsets_of_size(2))
-            .filter_map(|bigram| self.get_bigram_score(bigram, path.key_set.difference(bigram)))
+            .map(|bigram| self.get_bigram_score(bigram, path.key_set.difference(bigram)))
             .sum()
     }
 
@@ -112,6 +143,15 @@ impl AISBigrams {
             .insert(remaining, score);
     }
 
+    /// Makes every bigram's scorecast look updated for `layer`, with empty tables, so a missing bound rules a node
+    /// out when its unused letters can fill the keys left
+    #[cfg(test)]
+    pub(crate) fn mark_updated(&mut self, layer: usize) {
+        for scorecast in &mut self.scorecasts {
+            scorecast.pathkey_scores_by_layer = vec![Default::default(); layer];
+        }
+    }
+
     /// Call at the end of every layer. A layer n node records its n other keys, so layer 0 (a lone bigram)
     /// records nothing and is skipped. Table i then holds covers by i+1 other keys, the way `Scorecast` counts them.
     ///
@@ -121,44 +161,62 @@ impl AISBigrams {
         if layer == 0 {
             return;
         }
-        let threads = rayon::current_num_threads();
-        info!(layer, bigrams = NUM_BIGRAMS, threads, "Updating AIS bigram scorecasts");
+        // An update holds up to 3 dense tables at once: the previous round's result, `min_after` and the new result.
+        // 2 GB stays free for the rest of the solver.
+        let threads = threads_that_fit(
+            rayon::current_num_threads(),
+            3 * self.scorecasts[0].dense_table_bytes(),
+            2 << 30,
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        info!(
+            layer,
+            bigrams = NUM_BIGRAMS,
+            threads,
+            "Updating AIS bigram scorecasts"
+        );
         let start = Instant::now();
         // Rayon's threads don't inherit the caller's span, so without this the bigram lines print outside the layer
         let span = Span::current();
         // Held while logging, so `done` counts up line by line
         let done = Mutex::new(0);
-        let times: Vec<UpdateTimes> = self
-            .scorecasts
-            .par_iter_mut()
-            .enumerate()
-            .map(|(idx, scorecast)| {
-                let _enter = span.enter();
-                // Not parallel: already one scorecast per thread. Not can_drop: interactions are plain collision
-                // scores, which never drop when a letter is added.
-                let times = scorecast.update(threshold, false, false);
-                let mut done = done.lock().unwrap();
-                *done += 1;
-                debug!(
-                    bigram = %set32_to_string(Self::bigram_from_index(idx)),
-                    done = format_args!("{}/{}", *done, NUM_BIGRAMS),
-                    total = ?times.total,
-                    pad = ?times.pad,
-                    prep = ?times.prep,
-                    dfs = ?times.dfs,
-                    collect = ?times.collect,
-                    recorded = times.recorded,
-                    estimates = times.estimates,
-                    "Updated bigram scorecast"
-                );
-                times
-            })
-            .collect();
+        let times: Vec<UpdateTimes> = pool.install(|| {
+            self.scorecasts
+                .par_iter_mut()
+                .enumerate()
+                .map(|(idx, scorecast)| {
+                    let _enter = span.enter();
+                    // Not parallel: already one scorecast per thread. can_drop, so the estimates include every cover
+                    // `get_bigram_score` relies on, whether or not interactions ever drop when a letter is added.
+                    let times = scorecast.update(threshold, false, true);
+                    let mut done = done.lock().unwrap();
+                    *done += 1;
+                    debug!(
+                        bigram = %set32_to_string(Self::bigram_from_index(idx)),
+                        done = format_args!("{}/{}", *done, NUM_BIGRAMS),
+                        total = ?times.total,
+                        pad = ?times.pad,
+                        prep = ?times.prep,
+                        dfs = ?times.dfs,
+                        collect = ?times.collect,
+                        recorded = times.recorded,
+                        estimates = times.estimates,
+                        "Updated bigram scorecast"
+                    );
+                    times
+                })
+                .collect()
+        });
 
         let sum = |step: fn(&UpdateTimes) -> Duration| times.iter().map(step).sum::<Duration>();
         let mut totals: Vec<Duration> = times.iter().map(|t| t.total).collect();
         totals.sort_unstable();
-        let slowest = (0..NUM_BIGRAMS).max_by_key(|&idx| times[idx].total).unwrap();
+        let slowest = (0..NUM_BIGRAMS)
+            .max_by_key(|&idx| times[idx].total)
+            .unwrap();
         info!(
             layer,
             wall = ?start.elapsed(),
@@ -167,6 +225,7 @@ impl AISBigrams {
             pad = ?sum(|t| t.pad),
             prep = ?sum(|t| t.prep),
             dfs = ?sum(|t| t.dfs.iter().sum()),
+            min_after = ?sum(|t| t.min_after),
             collect = ?sum(|t| t.collect),
             fastest = ?totals[0],
             median = ?totals[NUM_BIGRAMS / 2],
@@ -327,13 +386,57 @@ mod tests {
             bigrams.insert_bigram_estimate(create_set32_str!(bigram), complement, score);
         }
         // "ad" spans two keys, so it isn't counted
-        assert_eq!(bigrams.get_path_score(&path), 15.0);
+        assert_eq!(bigrams.get_path_score(&path), Some(15.0));
 
-        // Only "bc" has a bound for this complement, so the other bigrams add 0
+        // Only "bc" has a bound for this complement. The scorecasts were never updated, so the other bigrams add 0.
         let path = KeyPath::from_set_path(create_set32s_vec!("abc,fg"));
         let complement = ALPHABET_SET32.difference(path.key_set);
         bigrams.insert_bigram_estimate(create_set32_str!("bc"), complement, 0.5);
-        assert_eq!(bigrams.get_path_score(&path), 0.5);
+        assert_eq!(bigrams.get_path_score(&path), Some(0.5));
+    }
+
+    #[test]
+    fn missing_bound_rules_out_a_node_only_when_its_letters_can_fill_the_keys_left() {
+        // 10 keys, 19 letters that aren't excluded
+        let mut bigrams = AISBigrams::new(10, excluded());
+        let path = KeyPath::from_set_path(create_set32s_vec!("ae,ts"));
+        let ae = create_set32_str!("ae");
+
+        // Before the first update there are no bounds, so a missing one adds 0
+        assert_eq!(bigrams.get_path_score(&path), Some(0.0));
+
+        // Updated for layer 1: 2-key nodes, 8 keys left. ae ts leaves 15 letters that aren't excluded, enough for 8
+        // keys, so a missing bound means every layout with these keys is over the threshold.
+        bigrams.mark_updated(1);
+        assert_eq!(bigrams.get_path_score(&path), None);
+        // One bigram's bound isn't enough: ts still has none
+        let remaining = bigrams.scorecasts[0].unused_letters(path.key_set);
+        bigrams.insert_bigram_estimate(ae, remaining, 2.0);
+        assert_eq!(bigrams.get_path_score(&path), None);
+        bigrams.insert_bigram_estimate(create_set32_str!("ts"), remaining, 3.0);
+        assert_eq!(bigrams.get_path_score(&path), Some(5.0));
+
+        // acdefg hilmno leaves 7 letters that aren't excluded (q r s t u w y) for 8 keys. A layout can still have
+        // these keys, with a key of only excluded letters, so a missing bound adds 0.
+        let path = KeyPath::from_set_path(create_set32s_vec!("acdefg,hilmno"));
+        assert_eq!(
+            bigrams.scorecasts[0]
+                .unused_letters(path.key_set)
+                .count_ones(),
+            7
+        );
+        assert_eq!(bigrams.get_path_score(&path), Some(0.0));
+        // With exactly 8 left it rules the node out: acdefg hilmn leaves o q r s t u w y
+        let path = KeyPath::from_set_path(create_set32s_vec!("acdefg,hilmn"));
+        assert_eq!(bigrams.get_path_score(&path), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "AIS bounds are for nodes with 2 keys")]
+    fn bounds_only_apply_to_their_layer() {
+        let mut bigrams = AISBigrams::new(10, excluded());
+        bigrams.mark_updated(1);
+        bigrams.get_path_score(&KeyPath::from_set_path(create_set32s_vec!("ae,ts,no")));
     }
 
     fn canonical(mut path: Vec<Set32>) -> Vec<Set32> {
@@ -411,8 +514,8 @@ mod tests {
             }
         }
         // update_all(1, ..) for ab alone, the other 350 bigrams would each run the DP for nothing
-        // Not parallel, not can_drop
-        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold, false, false);
+        // Not parallel, can_drop like update_all
+        bigrams.scorecasts[AISBigrams::bigram_index(ab)].update(threshold, false, true);
 
         // [ab, gh] leaves 2 of the 4 keys for wxyz. A 3+1 split puts the last letter on its own key.
         let best = ["wx,yz", "wy,xz", "wz,xy", "wxy", "wxz", "wyz", "xyz"]

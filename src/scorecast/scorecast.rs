@@ -57,12 +57,21 @@ const TABLE_BYTES: u64 = (std::mem::size_of::<f32>() as u64) << NUM_LETTERS;
 /// and the previous step's result takes one more. Call it after allocating the step's `min_after_table`, so the
 /// available memory already leaves it out. The result is the same for any count.
 fn scorecast_thread_count(layer: usize) -> usize {
-    let wanted = SCORECAST_THREAD_NUMS[layer.min(SCORECAST_THREAD_NUMS.len() - 1)];
+    threads_that_fit(
+        SCORECAST_THREAD_NUMS[layer.min(SCORECAST_THREAD_NUMS.len() - 1)],
+        TABLE_BYTES,
+        TABLE_BYTES,
+    )
+}
+
+/// `wanted` capped to how many threads fit in available memory when each holds `bytes_per_thread`, after `reserved`
+/// more. At least 1.
+pub(crate) fn threads_that_fit(wanted: usize, bytes_per_thread: u64, reserved: u64) -> usize {
     let Ok(mut system) = sysinfo::System::new() else {
         return wanted;
     };
     system.refresh_memory();
-    let fit = (system.available_memory().saturating_sub(TABLE_BYTES) / TABLE_BYTES) as usize;
+    let fit = (system.available_memory().saturating_sub(reserved) / bytes_per_thread) as usize;
     if fit < wanted {
         warn!(
             wanted,
@@ -186,9 +195,26 @@ impl Scorecast {
     }
 
     pub fn get_score_target_num_keys(&self, keys: Set32) -> Option<f32> {
-        let other = self.letters().difference(keys);
+        let other = self.unused_letters(keys);
         let res = self.partial_estimates_target_num_keys.get(&other).copied();
         res
+    }
+
+    /// The letters `get_score_target_num_keys(keys)` covers: the ones not in `keys`, without the excluded letters
+    pub fn unused_letters(&self, keys: Set32) -> Set32 {
+        self.letters().difference(keys)
+    }
+
+    /// How many keys the estimates cover the unused letters with, or None before the first `update`
+    pub fn keys_to_place(&self) -> Option<usize> {
+        (!self.pathkey_scores_by_layer.is_empty())
+            .then(|| self.target_num_keys - self.pathkey_scores_by_layer.len())
+    }
+
+    /// Bytes of one dense table in `update`: one f32 per set of letters up to the highest one this scorecast covers
+    pub fn dense_table_bytes(&self) -> u64 {
+        let highest = self.letters().max_item().map_or(0, |highest| highest + 1);
+        (std::mem::size_of::<f32>() as u64) << highest
     }
 
     /// `parallel` runs the estimate DFS on its own thread pool. Pass false when the caller already runs
@@ -196,9 +222,9 @@ impl Scorecast {
     /// The caller logs the returned times. With `parallel` false this logs nothing, so hundreds of updates running
     /// at once give one line each.
     ///
-    /// `can_drop` must be true if a recorded value can be lower than the value recorded for the same letters minus
-    /// one, as with score + AIS in the main scorecast. The AIS bigram scorecasts hold plain collision scores, which
-    /// never drop, so they pass false. True costs one more 512 MB table per DFS round.
+    /// `can_drop` must be true unless every recorded value is at least the value recorded for the same letters minus
+    /// one, as score + AIS in the main scorecast isn't. With it, the estimates cover every combination of pieces that
+    /// each have at least as many letters as keys, whatever the values. It costs one more dense table per DFS round.
     pub fn update(&mut self, threshold: f32, parallel: bool, can_drop: bool) -> UpdateTimes {
         let start = Instant::now();
         let mut times = UpdateTimes {
