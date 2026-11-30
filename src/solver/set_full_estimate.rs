@@ -34,8 +34,9 @@ pub static FULL_ESTIMATE_NODES_SEEN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 pub static SET_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets `is_valid_set` on every node of `layouts_to_eval`, and `is_valid` if a valid same-layer parent exists or
-/// score + AIS + scorecast estimate < threshold. `ais_bigrams` must be updated for this layer
-/// (`AISBigrams::update_all`), so its bounds are for the keys still to place.
+/// score + AIS + scorecast estimate < threshold. A node with no estimate is invalid unless it has a valid parent.
+/// `ais_bigrams` must be updated for this layer (`AISBigrams::update_all`), so its bounds are for the keys still to
+/// place.
 pub fn set_full_estimate(
     scorecast: &Scorecast,
     ais_bigrams: &AISBigrams,
@@ -55,7 +56,7 @@ pub fn set_full_estimate(
     let mut layouts_by_sum = layouts_to_eval.clone();
     layouts_by_sum.sort_by_key(|layout| -(layout.iter().sum::<usize>() as isize));
     // Sum of 100 * AIS / (score + AIS + scorecast estimate) and how many nodes it covers, over the nodes with no
-    // valid parent
+    // valid parent and an estimate
     let ais_share = Mutex::new((0.0f64, 0usize));
 
     for layout in layouts_by_sum {
@@ -198,15 +199,16 @@ pub fn set_full_estimate(
                                         node.is_valid = true;
                                         full_estimate_valid_counter
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    } else {
+                                    } else if let Some(estimate) =
+                                        // None: every way to put the unused letters on the keys left is over
+                                        // the threshold, so the node stays invalid
+                                        scorecast
+                                            .get_score_target_num_keys(node.path.key_set)
+                                    {
                                         // AIS: the node's own bigrams with the keys still to place. Neither its
                                         // score nor the scorecast's pieces count those.
                                         let ais = ais_bigrams.get_path_score(&node.path);
-                                        let score = node.score
-                                            + ais
-                                            + scorecast
-                                                .get_score_target_num_keys(node.path.key_set)
-                                                .unwrap_or(0.0);
+                                        let score = node.score + ais + estimate;
                                         // A node with no collisions, AIS or estimate is 0 / 0, which says
                                         // nothing about AIS
                                         if score > 0.0 {

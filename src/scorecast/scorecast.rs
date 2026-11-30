@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fs::{rename, File};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
-use tracing::{span, warn, Level};
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
 
 use crate::general::set32::Set32;
 use crate::globals::NUM_LETTERS;
@@ -70,6 +71,24 @@ fn scorecast_thread_count(layer: usize) -> usize {
         );
     }
     wanted.min(fit).max(1)
+}
+
+/// How long each step of one `Scorecast::update` took, and how much it read and wrote
+#[derive(Debug, Clone, Default)]
+pub struct UpdateTimes {
+    pub total: Duration,
+    /// `update_pathkey_scores_by_layer`: the layer's recorded scores, padded with single letters
+    pub pad: Duration,
+    /// Allocating the dense table and sorting every layer's base scores
+    pub prep: Duration,
+    /// One entry per DFS round, in order. The first round only copies a table, so it has no entry.
+    pub dfs: Vec<Duration>,
+    /// Converting the dense table to `partial_estimates_target_num_keys`
+    pub collect: Duration,
+    /// Letter sets recorded for the layer by `update_current_base_scores`
+    pub recorded: usize,
+    /// Size of `partial_estimates_target_num_keys` after the update
+    pub estimates: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -151,21 +170,29 @@ impl Scorecast {
 
     /// `parallel` runs the estimate DFS on its own thread pool. Pass false when the caller already runs
     /// scorecasts in parallel (`AISBigrams`): a pool per update only adds 512 MB tables to allocate and merge.
-    pub fn update(&mut self, threshold: f32, parallel: bool) {
-        let span_set_children = span!(Level::DEBUG, "Updating scorecast");
-        let _enter_children = span_set_children.enter();
+    /// The caller logs the returned times. With `parallel` false this logs nothing, so hundreds of updates running
+    /// at once give one line each.
+    pub fn update(&mut self, threshold: f32, parallel: bool) -> UpdateTimes {
+        let start = Instant::now();
+        let mut times = UpdateTimes {
+            recorded: self.current_pathkey_scores.len(),
+            ..Default::default()
+        };
         self.update_pathkey_scores_by_layer();
+        times.pad = start.elapsed();
         assert!(self.pathkey_scores_by_layer.len() < self.target_num_keys);
         self.partial_estimates_target_num_keys = self.generate_partial_estimates(
             threshold,
             self.target_num_keys - self.pathkey_scores_by_layer.len(),
             parallel,
+            &mut times,
         );
+        times.estimates = self.partial_estimates_target_num_keys.len();
+        times.total = start.elapsed();
+        times
     }
 
     fn update_pathkey_scores_by_layer(&mut self) {
-        let span_update_pathkey = span!(Level::DEBUG, "Updating pathkey scores by layer");
-        let _enter_children = span_update_pathkey.enter();
         let mut current_base_scores_hm: HashMap<Set32, f32> = self
             .current_pathkey_scores
             .iter()
@@ -188,6 +215,7 @@ impl Scorecast {
         threshold: f32,
         target_num_keys: usize,
         parallel: bool,
+        times: &mut UpdateTimes,
     ) -> HashMap<Set32, f32> {
         Self::build_hm_par_from_base_scores(
             &self.pathkey_scores_by_layer,
@@ -195,6 +223,7 @@ impl Scorecast {
             threshold,
             self.letters(),
             parallel,
+            times,
         )
     }
     // Take previous base_scores and union them with single letters such that the number of keys they represent equals the base score we are trying to add.
@@ -237,6 +266,7 @@ impl Scorecast {
         threshold: f32,
         letters: Set32,
         parallel: bool,
+        times: &mut UpdateTimes,
     ) -> HashMap<Set32, f32> {
         fn dfs(
             node_solution: Set32,
@@ -252,9 +282,7 @@ impl Scorecast {
             let new_visited = &mut second[0];
             let mut node_children = Vec::new();
             let node_score = nodes_solution[node_solution.0 as usize];
-            // println!("DFS: Node solution: {}", set32_to_string(node_solution));
             let range = 0..node_solution.min_item().unwrap_or(NUM_LETTERS as u32);
-            // println!("Range for DFS: {:?}", range);
             for i in range {
                 let child = node_solution.add(i);
                 if !nodes_solution[child.0 as usize].is_nan() {
@@ -317,8 +345,7 @@ impl Scorecast {
             }
             result
         }
-        let span_build_scorecast_par = span!(Level::DEBUG, "Updating pathkey scores by layer");
-        let _enter_children = span_build_scorecast_par.enter();
+        let prep_start = Instant::now();
         let mut result = vec![f32::NAN; 1 << NUM_LETTERS];
         let mut pathkey_scores_by_layer_sorted: Vec<Vec<(Set32, f32)>> = Vec::new();
         for map in pathkey_scores_by_layer {
@@ -329,6 +356,7 @@ impl Scorecast {
             next.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             pathkey_scores_by_layer_sorted.push(next);
         }
+        times.prep = prep_start.elapsed();
 
         let max_depth = NUM_LETTERS + 1;
         let mut total_layers_added = 0;
@@ -336,13 +364,6 @@ impl Scorecast {
         let mut layers_remaining = target_layer_count;
 
         while layers_remaining > 0 {
-            let span_layers_set = span!(
-                Level::DEBUG,
-                "Adding layer",
-                layers_remaining = layers_remaining,
-                total_layers_added = total_layers_added
-            );
-            let _enter_children = span_layers_set.enter();
             let layers_to_subtract = min(layers_remaining, pathkey_scores_by_layer_sorted.len());
             let layer_to_compare = &pathkey_scores_by_layer_sorted[layers_to_subtract - 1];
             if result_empty {
@@ -354,6 +375,7 @@ impl Scorecast {
                 total_layers_added += layers_to_subtract;
                 continue;
             }
+            let round_start = Instant::now();
             // Sets with excluded letters are never recorded, so starting from them finds nothing
             let starters = letters.subsets_of_size(total_layers_added as u32);
 
@@ -396,9 +418,21 @@ impl Scorecast {
             };
             layers_remaining -= layers_to_subtract;
             total_layers_added += layers_to_subtract;
+            times.dfs.push(round_start.elapsed());
+            // Only the main scorecast logs each round: the AIS bigram scorecasts run hundreds at once
+            if parallel {
+                debug!(
+                    round = times.dfs.len(),
+                    layers_remaining,
+                    total_layers_added,
+                    elapsed = ?round_start.elapsed(),
+                    "Scorecast DFS round done"
+                );
+            }
         }
 
-        result
+        let collect_start = Instant::now();
+        let estimates = result
             .into_iter()
             .enumerate()
             .filter_map(|(i, v)| {
@@ -408,7 +442,9 @@ impl Scorecast {
                     None
                 }
             })
-            .collect()
+            .collect();
+        times.collect = collect_start.elapsed();
+        estimates
     }
 }
 
@@ -527,6 +563,31 @@ mod tests {
             scorecast.get_score_target_num_keys(placed.union(crate::create_set32_str!("z"))),
             Some(4.0)
         );
+    }
+
+    // set_full_estimate prunes a node with no estimate, which relies on this. Runs one real partial-estimate round,
+    // which allocates about 1 GB (two dense tables).
+    // cargo test --release --lib missing_estimate -- --nocapture
+    #[test]
+    fn missing_estimate_means_every_cover_is_over_threshold() {
+        let mut table: HashMap<Set32, f32> = ALPHABET_SET32
+            .subsets_of_size(1)
+            .map(|s| (s, 0.0))
+            .collect();
+        table.insert(crate::create_set32_str!("ab"), 0.6);
+        table.insert(crate::create_set32_str!("cd"), 0.6);
+        let estimates = Scorecast::build_hm_par_from_base_scores(
+            &[table],
+            2,
+            1.0,
+            ALPHABET_SET32,
+            false,
+            &mut UpdateTimes::default(),
+        );
+        // ab + cd = 1.2 is the only 2-key cover of abcd
+        assert_eq!(estimates.get(&crate::create_set32_str!("abcd")), None);
+        // ab + c = 0.6 is under
+        assert_eq!(estimates.get(&crate::create_set32_str!("abc")), Some(&0.6));
     }
 
     #[test]

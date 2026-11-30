@@ -112,6 +112,7 @@ cargo test --release --test env_fixtures -- --ignored                # on EC2; f
 4. **`set_full_estimate`** (`solver/set_full_estimate.rs`, skipped on the last layer, whose nodes have no children) goes over `next_layouts` in descending letter-sum order, so parents come first. It rewrites every node **in place** with `is_valid_set = true`. A node gets `is_valid` if either:
    - some valid same-layer parent (the same path with one more letter on some key) exists, or
    - `score + ais_bigrams.get_path_score(path) + scorecast.get_score_target_num_keys(key_set) < threshold`. The AIS term covers collisions between the node's own bigrams and the keys still to place; neither the node's score nor the scorecast's pieces count those. It logs the average of 100 × AIS / (that sum) over the nodes it checks.
+   - A node with no estimate is invalid unless it has a valid parent. The scorecast only writes covers that sum to at most the threshold, so a missing estimate means every cover of the unused letters is over it.
    - With `USE_FULL_ESTIMATE2`, `solver/set_full_estimate2.rs` computes the same flags in reverse: each valid node marks its same-layer children (one letter fewer). Marks wait in memory (`solver/pending_marks.rs`) until the child chunk is evaluated. If the marks that can be flushed exceed `FULL_ESTIMATE_CACHE_BYTES`, the workers freeze and those marks are written to disk.
 5. Set `layouts_to_eval = next_layouts`, increment `layer`, and `state.save()`. Repeat while `layer < config.num_layers` (`target_num_keys` in production). A later call with a higher `num_layers` resumes from `progress.bin`.
 6. **`save_best_solution`** (`solver/best_solution.rs`) runs after the loop, on every call. It writes the lowest-scoring complete layout to `{directory}/best.json`.
@@ -153,7 +154,7 @@ Reads use `pread` (`nix`/`libc`), so the solver is Unix-only. Workers split as `
 ## Gotchas
 
 - **`RESET_DIR = true` wipes `ITERATION_ID/` on every start.** Set it to `false` to resume a run.
-- **`scorecasts/` is not cleared by `RESET_DIR`.** A stale `scorecast_{layer}.bin` is silently loaded. Delete it when you change the threshold, dictionary or `NUM_KEYS`.
+- **`scorecasts/` is not cleared by `RESET_DIR`.** A stale `scorecast_{layer}.bin` is silently loaded. Delete it when you change the threshold, dictionary or `NUM_KEYS`. One built with a lower threshold is missing estimates for covers between the two thresholds, and a missing estimate prunes the node.
 - **The production trie path is `HM_TRIE`**, and `SOLVER_DICT` is unused. To change the dictionary, regenerate the trie with `cargo run --release --bin make_trie -- DICT.json` (or `make_trie_at`) and update `HM_TRIE`. The solver panics if the trie is missing.
 - **`set_full_estimate` re-encodes node chunks at their original offset**, so a node's encoded size must not change. That's why the flags are two `bool`s rather than `Option<bool>`. Don't add variable-width fields that it mutates.
 - **Path construction must keep canonical key order.** Trie edge lookup is a binary search and symmetry breaking relies on that order. The `#[cfg(debug_assertions)]` checks in `set_children` catch violations (run with `--profile dev-opt`).

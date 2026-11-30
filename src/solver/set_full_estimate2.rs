@@ -22,7 +22,8 @@ use crate::{
 };
 
 /// Same result as `set_full_estimate`: every node gets `is_valid_set`, and `is_valid` if score + AIS + scorecast
-/// estimate < threshold or a valid same-layer parent (one more letter on a key) needs it.
+/// estimate < threshold or a valid same-layer parent (one more letter on a key) needs it. A node with no estimate
+/// is invalid unless a parent needs it.
 ///
 /// Instead of reading its parents, each valid node marks its children (one letter fewer). Layouts run parents
 /// first, so a chunk's marks are all in before it's evaluated. Marks wait in memory until then, unless the ones
@@ -46,7 +47,7 @@ pub fn set_full_estimate2(
     let chunks = LayerChunks::load(directory, layouts);
     let mut marks = PendingMarks::new(&chunks, cap_bytes);
     // Sum of 100 * AIS / (score + AIS + scorecast estimate) and how many nodes it covers, over the nodes no parent
-    // marked
+    // marked that have an estimate
     let ais_share = Mutex::new((0.0f64, 0usize));
 
     for current in 0..chunks.layouts.len() {
@@ -83,15 +84,17 @@ pub fn set_full_estimate2(
                         for node in &mut nodes {
                             node.is_valid_set = true;
                             // Already valid if a parent marked it, here or in an earlier flush
-                            if !node.is_valid && !marked.contains(&node.path.value) {
+                            if node.is_valid || marked.contains(&node.path.value) {
+                                node.is_valid = true;
+                            } else if let Some(estimate) =
+                                // None: every way to put the unused letters on the keys left is over the
+                                // threshold, so the node stays invalid
+                                scorecast.get_score_target_num_keys(node.path.key_set)
+                            {
                                 // AIS: the node's own bigrams with the keys still to place. Neither its score
                                 // nor the scorecast's pieces count those.
                                 let ais = ais_bigrams.get_path_score(&node.path);
-                                let score = node.score
-                                    + ais
-                                    + scorecast
-                                        .get_score_target_num_keys(node.path.key_set)
-                                        .unwrap_or(0.0);
+                                let score = node.score + ais + estimate;
                                 // A node with no collisions, AIS or estimate is 0 / 0, which says nothing
                                 // about AIS
                                 if score > 0.0 {
@@ -99,8 +102,6 @@ pub fn set_full_estimate2(
                                     share_count += 1;
                                 }
                                 node.is_valid = score < threshold;
-                            } else {
-                                node.is_valid = true;
                             }
                             if node.is_valid {
                                 marks.mark_children(&node.path);
@@ -292,8 +293,20 @@ pub(crate) mod tests {
             .unwrap_or(f32::INFINITY)
     }
 
+    /// A scorecast with estimate 0 for every combo set of the layer, so only the scores and the parents decide
+    fn zero_scorecast(directory: &str, layouts: &[&[usize]]) -> Scorecast {
+        let mut scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
+        let chunks = LayerChunks::load(directory, layouts.iter().map(|l| l.to_vec()).collect());
+        for &combo_set in chunks.metadata.iter().flat_map(|m| m.items.keys()) {
+            scorecast
+                .partial_estimates_target_num_keys
+                .insert(ALPHABET_SET32.difference(combo_set), 0.0);
+        }
+        scorecast
+    }
+
     /// A scorecast with estimates (0 to `unit`) for two thirds of the layer's combo sets, so the scorecast term
-    /// isn't always 0
+    /// isn't always 0. The other third has none, so their nodes are invalid unless a parent needs them.
     fn filled_scorecast(directory: &str, layouts: &[&[usize]], unit: f32) -> Scorecast {
         let mut scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
         let chunks = LayerChunks::load(directory, layouts.iter().map(|l| l.to_vec()).collect());
@@ -377,8 +390,11 @@ pub(crate) mod tests {
             let median = threshold_for(&scores, 0.5);
             let no_ais = || AISBigrams::new(NUM_KEYS, Set32::EMPTY);
             let estimates = [
-                (Scorecast::new(NUM_KEYS, Set32::EMPTY), no_ais()),
-                (filled_scorecast(template_dir, layout_list, median), no_ais()),
+                (zero_scorecast(template_dir, layout_list), no_ais()),
+                (
+                    filled_scorecast(template_dir, layout_list, median),
+                    no_ais(),
+                ),
                 (
                     filled_scorecast(template_dir, layout_list, median),
                     filled_ais(template_dir, layout_list, median / 8.0),
@@ -433,10 +449,11 @@ pub(crate) mod tests {
         assert!(capped_freezes > 0, "No capped run flushed");
     }
 
-    /// A node with no parent layout is valid exactly when score + AIS + scorecast estimate is under the threshold, in
-    /// both versions. The AIS has to make some node invalid, or this only tests the scorecast.
+    /// A node with no parent layout is valid exactly when it has a scorecast estimate and score + AIS + estimate is
+    /// under the threshold, in both versions. The AIS and a missing estimate each have to make some node invalid
+    /// that would be valid without them, or this doesn't test them.
     #[test]
-    fn ais_counts_toward_the_estimate() {
+    fn nodes_without_parents_follow_the_estimate() {
         let template = tempfile::tempdir().unwrap();
         let template_dir = template.path().to_str().unwrap();
         write_layer(template_dir, LETTERS, &LAYOUTS);
@@ -452,24 +469,36 @@ pub(crate) mod tests {
             no_parents.iter().map(|l| l.to_vec()).collect(),
         );
         let mut expected = HashMap::new();
-        let mut invalid_from_ais = 0;
+        let (mut invalid_from_ais, mut invalid_from_missing) = (0, 0);
         for layout in 0..chunks.layouts.len() {
             let file = chunks.open(layout);
             for &combo_set in chunks.metadata[layout].items.keys() {
                 for node in chunks.read(&file, layout, combo_set) {
                     let ais = ais_bigrams.get_path_score(&node.path);
-                    let estimate = scorecast
-                        .get_score_target_num_keys(combo_set)
-                        .unwrap_or(0.0);
-                    let is_valid = node.score + ais + estimate < threshold;
-                    if !is_valid && node.score + estimate < threshold {
-                        invalid_from_ais += 1;
-                    }
+                    let is_valid = match scorecast.get_score_target_num_keys(combo_set) {
+                        Some(estimate) => {
+                            let is_valid = node.score + ais + estimate < threshold;
+                            if !is_valid && node.score + estimate < threshold {
+                                invalid_from_ais += 1;
+                            }
+                            is_valid
+                        }
+                        None => {
+                            if node.score + ais < threshold {
+                                invalid_from_missing += 1;
+                            }
+                            false
+                        }
+                    };
                     expected.insert(node.path.value, (true, is_valid));
                 }
             }
         }
         assert!(invalid_from_ais > 0, "The AIS made no node invalid");
+        assert!(
+            invalid_from_missing > 0,
+            "A missing estimate made no node invalid"
+        );
 
         for version in [1, 2] {
             let dir = tempfile::tempdir().unwrap();
@@ -513,12 +542,12 @@ pub(crate) mod tests {
     /// so neither gets a warmer machine. The lowest-scoring `pass` share of nodes passes on score alone. Every run
     /// starts from a fresh copy of the same layer and must leave the same bytes on disk as the original's first run.
     fn compare_speed(letters: &str, layout_list: &[&[usize]], runs: usize, pass: f64) {
-        let scorecast = Scorecast::new(NUM_KEYS, Set32::EMPTY);
         let ais_bigrams = AISBigrams::new(NUM_KEYS, Set32::EMPTY);
         let layouts: Vec<Vec<usize>> = layout_list.iter().map(|l| l.to_vec()).collect();
         let template = tempfile::tempdir().unwrap();
         let template_dir = template.path().to_str().unwrap();
         write_layer(template_dir, letters, layout_list);
+        let scorecast = zero_scorecast(template_dir, layout_list);
         let scores = sorted_scores(template_dir, layout_list);
         let threshold = threshold_for(&scores, pass);
         let passing = scores.partition_point(|&score| score < threshold);
@@ -543,7 +572,9 @@ pub(crate) mod tests {
                 let directory = dir.path().to_str().unwrap();
                 let start = Instant::now();
                 match version {
-                    0 => set_full_estimate(&scorecast, &ais_bigrams, &layouts, directory, threshold),
+                    0 => {
+                        set_full_estimate(&scorecast, &ais_bigrams, &layouts, directory, threshold)
+                    }
                     1 => {
                         let stats = set_full_estimate2(
                             &scorecast,

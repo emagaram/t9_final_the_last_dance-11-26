@@ -192,7 +192,18 @@ fn update_scorecast(
     } else {
         info!(layer = layer, "No existing scorecast found, creating a new one");
         set_scorecast_base_scores(layer, scorecast, ais_bigrams, layouts, directory);
-        scorecast.update(threshold, true);
+        let times = scorecast.update(threshold, true);
+        info!(
+            layer,
+            total = ?times.total,
+            pad = ?times.pad,
+            prep = ?times.prep,
+            dfs = ?times.dfs,
+            collect = ?times.collect,
+            recorded = times.recorded,
+            estimates = times.estimates,
+            "Updated scorecast"
+        );
         scorecast.save(&scorecast_path);
     }
 }

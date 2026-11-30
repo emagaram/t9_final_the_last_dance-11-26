@@ -1,13 +1,16 @@
-use std::time::Instant;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use bincode::{Decode, Encode};
 use rayon::prelude::*;
-use tracing::{debug, info};
+use tracing::{debug, info, Span};
 
 use crate::{
     general::{key_path::KeyPath, set32::Set32},
     globals::NUM_LETTERS,
-    scorecast::scorecast::{Scorecast, ScorecastEncodeable},
+    scorecast::scorecast::{Scorecast, ScorecastEncodeable, UpdateTimes},
     util::set32_to_string,
 };
 
@@ -111,23 +114,65 @@ impl AISBigrams {
 
     /// Call at the end of every layer. A layer n node records its n other keys, so layer 0 (a lone bigram)
     /// records nothing and is skipped. Table i then holds covers by i+1 other keys, the way `Scorecast` counts them.
+    ///
+    /// The bigrams run in parallel, so each logs one line with its times when it finishes, in finishing order. The
+    /// summary compares the wall time to `busy`, the sum of every bigram's time.
     pub fn update_all(&mut self, layer: usize, threshold: f32) {
         if layer == 0 {
             return;
         }
+        let threads = rayon::current_num_threads();
+        info!(layer, bigrams = NUM_BIGRAMS, threads, "Updating AIS bigram scorecasts");
         let start = Instant::now();
-        self.scorecasts
+        // Rayon's threads don't inherit the caller's span, so without this the bigram lines print outside the layer
+        let span = Span::current();
+        // Held while logging, so `done` counts up line by line
+        let done = Mutex::new(0);
+        let times: Vec<UpdateTimes> = self
+            .scorecasts
             .par_iter_mut()
             .enumerate()
-            .for_each(|(idx, scorecast)| {
-                debug!(
-                    bigram = set32_to_string(Self::bigram_from_index(idx)),
-                    "Updating bigram scorecast"
-                );
+            .map(|(idx, scorecast)| {
+                let _enter = span.enter();
                 // Already one scorecast per thread, so each runs single-threaded
-                scorecast.update(threshold, false);
-            });
-        info!(layer = layer, elapsed = ?start.elapsed(), "Updated AIS bigram scorecasts");
+                let times = scorecast.update(threshold, false);
+                let mut done = done.lock().unwrap();
+                *done += 1;
+                debug!(
+                    bigram = %set32_to_string(Self::bigram_from_index(idx)),
+                    done = format_args!("{}/{}", *done, NUM_BIGRAMS),
+                    total = ?times.total,
+                    pad = ?times.pad,
+                    prep = ?times.prep,
+                    dfs = ?times.dfs,
+                    collect = ?times.collect,
+                    recorded = times.recorded,
+                    estimates = times.estimates,
+                    "Updated bigram scorecast"
+                );
+                times
+            })
+            .collect();
+
+        let sum = |step: fn(&UpdateTimes) -> Duration| times.iter().map(step).sum::<Duration>();
+        let mut totals: Vec<Duration> = times.iter().map(|t| t.total).collect();
+        totals.sort_unstable();
+        let slowest = (0..NUM_BIGRAMS).max_by_key(|&idx| times[idx].total).unwrap();
+        info!(
+            layer,
+            wall = ?start.elapsed(),
+            threads,
+            busy = ?sum(|t| t.total),
+            pad = ?sum(|t| t.pad),
+            prep = ?sum(|t| t.prep),
+            dfs = ?sum(|t| t.dfs.iter().sum()),
+            collect = ?sum(|t| t.collect),
+            fastest = ?totals[0],
+            median = ?totals[NUM_BIGRAMS / 2],
+            slowest = ?times[slowest].total,
+            slowest_bigram = %set32_to_string(Self::bigram_from_index(slowest)),
+            "Updated AIS bigram scorecasts"
+        );
     }
 }
 
