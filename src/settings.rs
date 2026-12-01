@@ -10,7 +10,7 @@ pub const ITERATION_ID: &str = "iteration_2";
 pub const RESET_DIR: bool = true;
 pub const SAVE_TO_S3: bool = true;
 pub const READ_BATCH_SIZE: usize = 10;
-pub const READ_CALC_RATIO: usize = 2;
+pub const READ_CALC_RATIO: usize = 1;
 pub const WRITE_BUFFER_SIZE: usize = 20;
 /// Use set_full_estimate2 (valid nodes mark their children) instead of set_full_estimate (nodes read their parents)
 pub const USE_FULL_ESTIMATE2: bool = false;
@@ -21,7 +21,7 @@ pub const FULL_ESTIMATE_CACHE_BYTES: usize = 4 << 34;
 pub const SCORECAST_THREAD_NUMS: [usize; 3] = [20, 20, 20];
 /// Letters every bigram scorecast ignores. They can still be one of the bigram's own two letters.
 /// 'zpxkjvb are some of the least frequent in that order
-pub const AIS_BIGRAM_EXCLUDED_CHARS: &str = "'zpxkjvb";
+pub const AIS_BIGRAM_EXCLUDED_CHARS: &str = "'zpxkjv";
 pub const PRINT_NODE_EVERY: usize = 500_000;
 pub const PRINT_TASK_EVERY: usize = 100_000;
 
